@@ -4,7 +4,7 @@ import { Pool } from "pg";
 import { z } from "zod";
 import { afterAll, afterEach, beforeEach, onTestFinished, expect, it } from "vitest";
 import { build } from "esbuild";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { serveApp } from "../support/sdk-channels.ts";
 import { handler, web } from "@agentkit/sdk/channels";
 import {
@@ -314,130 +314,143 @@ it("resumes an order workflow after restart without reading a changed order twic
     ).toEqual([{ actor: "maya" }]);
 });
 
-it("recovers interrupted chat in Chromium and posts only the update approved in React", async () => {
-    const post = tool({
-        name: "post",
-        description: "Publish an update",
-        input: z.object({ body: z.string() }),
-        effect: "send",
-        async run({ body }, ctx) {
-            await pool.query(`INSERT INTO ${schema}.posts VALUES ($1,$2,$3)`, [
-                ctx.callId,
-                ctx.user,
-                body,
-            ]);
-            return { published: true };
-        },
-    });
-    const writer = agent({
-        name: "writer",
-        tools: [post],
-        instructions: "Draft and publish updates",
-        model: await assistantModel([
-            { prompt: "Draft a release update", reply: "Release ready." },
-            {
-                prompt: "Publish that",
-                check: (b) => expect(JSON.stringify(b.messages)).toContain("Release ready."),
-                reply: { id: "publish", name: "post", input: { body: "Release ready." } },
-            },
-            { result: { id: "publish", content: { published: true } }, reply: "Published." },
-        ]),
-    });
-    const runtime = createRuntime({
-        agents: [writer],
-        store: postgres({ pool, schema }),
-        channels: [web()],
-    });
-    const chat = handler(runtime, "web", {
-        agent: writer,
-        identify: async () => ({ ...requester, user: "editor" }),
-    });
-    const bundle = await build({
-        stdin: {
-            resolveDir: import.meta.dirname,
-            contents: `
+for (const browserType of [chromium, firefox, webkit]) {
+    it.each(["Approve", "Decline"])(
+        browserType.name() + " recovers interrupted React chat and honors %s",
+        async (decision) => {
+            const authorized = decision === "Approve";
+            const confirmation = authorized ? "Published." : "Kept as a draft.";
+            const post = tool({
+                name: "post",
+                description: "Publish an update",
+                input: z.object({ body: z.string() }),
+                effect: "send",
+                async run({ body }, ctx) {
+                    await pool.query(`INSERT INTO ${schema}.posts VALUES ($1,$2,$3)`, [
+                        ctx.callId,
+                        ctx.user,
+                        body,
+                    ]);
+                    return { published: true };
+                },
+            });
+            const writer = agent({
+                name: "writer",
+                tools: [post],
+                instructions: "Draft and publish updates",
+                model: await assistantModel([
+                    { prompt: "Draft a release update", reply: "Release ready." },
+                    {
+                        prompt: "Publish that",
+                        check: (b) =>
+                            expect(JSON.stringify(b.messages)).toContain("Release ready."),
+                        reply: { id: "publish", name: "post", input: { body: "Release ready." } },
+                    },
+                    {
+                        result: authorized
+                            ? { id: "publish", content: { published: true } }
+                            : { id: "publish", error: true },
+                        reply: confirmation,
+                    },
+                ]),
+            });
+            const runtime = createRuntime({
+                agents: [writer],
+                store: postgres({ pool, schema }),
+                channels: [web()],
+            });
+            const chat = handler(runtime, "web", {
+                agent: writer,
+                identify: async () => ({ ...requester, user: "editor" }),
+            });
+            const bundle = await build({
+                stdin: {
+                    resolveDir: import.meta.dirname,
+                    contents: `
             import { createElement } from "react";
             import { createRoot } from "react-dom/client";
             import { Chat } from "@agentkit/sdk/react";
             createRoot(document.querySelector("main")).render(createElement(Chat, {url:"/chat"}));
         `,
-        },
-        platform: "browser",
-        bundle: true,
-        write: false,
-        jsx: "automatic",
-        conditions: ["agentkit-source"],
-        define: { "process.env.NODE_ENV": JSON.stringify("production") },
-    });
-    const app = await serveApp();
-    let interrupted = false;
-    const resumes: string[] = [];
-    app.mount("/chat", async (req) => {
-        const url = new URL(req.url);
-        if (url.pathname === "/events") resumes.push(url.search);
-        const response = await chat(req);
-        if (interrupted || url.pathname !== "/messages" || !response.body) return response;
-        const stream = response.body.pipeThrough(
-            new TransformStream<Uint8Array, Uint8Array>({
-                transform(chunk, controller) {
-                    controller.enqueue(chunk);
-                    if (new TextDecoder().decode(chunk).includes(`"type":"text"`)) {
-                        interrupted = true;
-                        controller.terminate();
-                    }
                 },
-            }),
-        );
-        return new Response(stream, { headers: response.headers });
-    });
-    app.mount(
-        "/client.js",
-        async () =>
-            new Response(bundle.outputFiles[0]!.text, {
-                headers: { "content-type": "text/javascript" },
-            }),
+                platform: "browser",
+                bundle: true,
+                write: false,
+                jsx: "automatic",
+                conditions: ["agentkit-source"],
+                define: { "process.env.NODE_ENV": JSON.stringify("production") },
+            });
+            const app = await serveApp();
+            let interrupted = false;
+            const resumes: string[] = [];
+            app.mount("/chat", async (req) => {
+                const url = new URL(req.url);
+                if (url.pathname === "/events") resumes.push(url.search);
+                const response = await chat(req);
+                if (interrupted || url.pathname !== "/messages" || !response.body) return response;
+                const stream = response.body.pipeThrough(
+                    new TransformStream<Uint8Array, Uint8Array>({
+                        transform(chunk, controller) {
+                            controller.enqueue(chunk);
+                            if (new TextDecoder().decode(chunk).includes(`"type":"text"`)) {
+                                interrupted = true;
+                                controller.terminate();
+                            }
+                        },
+                    }),
+                );
+                return new Response(stream, { headers: response.headers });
+            });
+            app.mount(
+                "/client.js",
+                async () =>
+                    new Response(bundle.outputFiles[0]!.text, {
+                        headers: { "content-type": "text/javascript" },
+                    }),
+            );
+            app.mount(
+                "/editor",
+                async () =>
+                    new Response(`<!doctype html><main></main><script src="/client.js"></script>`, {
+                        headers: { "content-type": "text/html" },
+                    }),
+            );
+            const posts = async () =>
+                (
+                    await pool.query<{ body: string }>(
+                        `SELECT body FROM ${schema}.posts WHERE actor='editor'`,
+                    )
+                ).rows;
+            const browser = await browserType.launch();
+            try {
+                const page = await browser.newPage();
+                page.setDefaultTimeout(8000);
+                await page.goto(app.url + "/editor");
+                const input = page.getByRole("textbox");
+                await input.fill("Draft a release update");
+                await input.press("Enter");
+                await page.getByRole("button", { name: "Send" }).waitFor();
+                await expect.poll(() => resumes.length).toBe(1);
+                expect(interrupted).toBe(true);
+                await page.getByText("Release ready.", { exact: true }).waitFor();
+                await input.fill("Publish that");
+                await input.press("Enter");
+                const review = page.getByRole("button", { name: decision, exact: true });
+                await review.waitFor();
+                await page.locator("[data-status=\"waiting\"]").waitFor();
+                expect(resumes).toHaveLength(1);
+                expect(await posts()).toEqual([]);
+                await review.click();
+                await page.getByText(confirmation, { exact: true }).waitFor();
+                expect(await posts()).toEqual(authorized ? [{ body: "Release ready." }] : []);
+            } finally {
+                await browser.close();
+                await app.close();
+                await runtime.close();
+            }
+        },
     );
-    app.mount(
-        "/editor",
-        async () =>
-            new Response(`<!doctype html><main></main><script src="/client.js"></script>`, {
-                headers: { "content-type": "text/html" },
-            }),
-    );
-    const posts = async () =>
-        (
-            await pool.query<{ body: string }>(
-                `SELECT body FROM ${schema}.posts WHERE actor='editor'`,
-            )
-        ).rows;
-    const browser = await chromium.launch();
-    try {
-        const page = await browser.newPage();
-        page.setDefaultTimeout(8000);
-        await page.goto(app.url + "/editor");
-        const input = page.getByRole("textbox");
-        await input.fill("Draft a release update");
-        await input.press("Enter");
-        await page.getByRole("button", { name: "Send" }).waitFor();
-        await expect.poll(() => resumes.length).toBe(1);
-        expect(interrupted).toBe(true);
-        await page.getByText("Release ready.", { exact: true }).waitFor();
-        await input.fill("Publish that");
-        await input.press("Enter");
-        const approve = page.getByRole("button", { name: "Approve" });
-        await approve.waitFor();
-        await page.locator("[data-status=\"waiting\"]").waitFor();
-        expect(resumes).toHaveLength(1);
-        expect(await posts()).toEqual([]);
-        await approve.click();
-        await page.getByText("Published.", { exact: true }).waitFor();
-        expect(await posts()).toEqual([{ body: "Release ready." }]);
-    } finally {
-        await browser.close();
-        await app.close();
-        await runtime.close();
-    }
-});
+}
 
 it("resumes a calendar question and connection under the original account after restart", async () => {
     await pool.query(`CREATE TABLE ${schema}.calendars (owner text, token text, opening text);

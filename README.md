@@ -87,7 +87,7 @@ Read the [deployment checklist](.docs/operations/deployment.md), [security guide
 Use Docker Compose for the PostgreSQL and Temporal suites. Run the following after installing dependencies.
 
 ```sh
-pnpm --filter @agentkit/tests exec playwright install chromium
+pnpm --filter @agentkit/tests exec playwright install chromium firefox webkit
 pnpm verify
 pnpm stack:down
 ```

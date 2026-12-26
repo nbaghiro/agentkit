@@ -399,7 +399,7 @@ type Shared = {
     timers: Map<string, ReturnType<typeof setTimeout>>;
     active: Map<string, AbortController>;
     instance: string;
-    beat?: { timer: ReturnType<typeof setInterval>; at: number };
+    beat?: { timer: ReturnType<typeof setInterval>; at: number; pending?: Promise<void> };
     sweeps: ReturnType<typeof setInterval>[];
     // In-process runs and resumed runs still going, so `close` can wait for them.
     running: Set<Promise<unknown>>;
@@ -1129,8 +1129,11 @@ async function shutdown(shared: Shared, opts: CloseOptions = {}) {
     shared.timers.clear();
     for (const timer of shared.later) clearTimeout(timer);
     shared.later.clear();
-    if (shared.beat) clearInterval(shared.beat.timer);
-    delete shared.beat;
+    if (shared.beat) {
+        clearInterval(shared.beat.timer);
+        await shared.beat.pending?.catch(() => {});
+        delete shared.beat;
+    }
     if (shared.config.store && !shared.config.durable)
         await shared.store
             .beat(shared.instance, 0)
@@ -1239,27 +1242,33 @@ async function terminate(
 }
 // Marks this runtime alive while it executes in-process runs, so others don't recover them.
 async function heartbeat(shared: Shared) {
-    const write = async () => {
-        const now = Date.now();
-        if (shared.beat) shared.beat.at = now;
-        await shared.store.beat(shared.instance, now);
-    };
-    if (shared.beat) {
-        if (Date.now() - shared.beat.at > STALE / 3) await write();
-        return;
+    if (!shared.beat) {
+        const timer = setInterval(() => {
+            if (!shared.active.size && !shared.timers.size && !shared.beat?.pending) {
+                clearInterval(timer);
+                delete shared.beat;
+                return;
+            }
+            heartbeat(shared).catch((error: unknown) =>
+                log(shared, "warn", "Runtime heartbeat failed", { err: error }),
+            );
+        }, STALE / 3).unref();
+        shared.beat = { timer, at: 0 };
     }
-    const timer = setInterval(() => {
-        if (!shared.active.size && !shared.timers.size) {
-            clearInterval(timer);
-            delete shared.beat;
-            return;
-        }
-        write().catch((error: unknown) =>
-            log(shared, "warn", "Runtime heartbeat failed", { err: error }),
-        );
-    }, STALE / 3).unref();
-    shared.beat = { timer, at: 0 };
-    await write();
+    const beat = shared.beat;
+    if (beat.pending) return beat.pending;
+    const now = Date.now();
+    if (beat.at && now - beat.at < STALE / 3) return;
+    // Every new run must wait for its owner's first committed heartbeat.
+    beat.pending = shared.store
+        .beat(shared.instance, now)
+        .then(() => {
+            beat.at = now;
+        })
+        .finally(() => {
+            delete beat.pending;
+        });
+    return beat.pending;
 }
 // After a restart, for in-process runs whose runtime stopped and that this runtime can run (see
 // `responsible`): a run cut off mid-segment ends as failed with code "interrupted", and a run
@@ -1267,12 +1276,14 @@ async function heartbeat(shared: Shared) {
 // outbox is retried.
 async function recoverLocal(shared: Shared) {
     if (shared.closed) return;
+    // A peer can start between reads. Check liveness after discovering candidate runs.
+    const candidates = await shared.store.unfinished();
     const alive = new Set(await shared.store.alive(Date.now() - STALE));
     // An owner with this runtime's instance name and another id is this process before a restart.
     const name = shared.config.instance;
     const earlier = (owner: string) =>
         name !== undefined && owner.startsWith(name + "#") && owner !== shared.instance;
-    for (const u of await shared.store.unfinished()) {
+    for (const u of candidates) {
         if (shared.closed) return;
         if (!u.owner || u.owner === shared.instance || (alive.has(u.owner) && !earlier(u.owner)))
             continue;

@@ -34,10 +34,14 @@ const agents = endpoints.map(({ name, apiKey, baseURL }) =>
                 retry: name === "safe",
                 async run(_, ctx) {
                     const owner = { workspace: ctx.workspace, user: ctx.user ?? "" };
-                    await pool.query(`INSERT INTO ${schema}.published VALUES ($1,$2,$3)`, [
-                        ctx.callId,
-                        ctx.user,
+                    await pool.query(
+                        `INSERT INTO ${schema}.published VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+                        [ctx.callId, ctx.user, name],
+                    );
+                    await pool.query(`INSERT INTO ${schema}.attempts VALUES ($1,$2,$3)`, [
                         name,
+                        ctx.callId,
+                        process.pid,
                     ]);
                     await store.update(owner, "receipt:" + name, () => ctx.callId);
                     return new Promise<never>(() => {});

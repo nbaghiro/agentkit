@@ -47,7 +47,7 @@ it("runs the repository, SDK and installed consumer checks locally and in CI", (
     for (const command of ["pnpm check", "pnpm test:repo", "pnpm test:sdk"]) {
         expect(ci).toContain("run: " + command + "\n");
     }
-    expect(ci).toContain("playwright install --with-deps chromium");
+    expect(ci).toContain("playwright install --with-deps chromium firefox webkit");
     expect(ci).toContain("AGENTKIT_CHECK_PACKED_POSTGRES");
     expect(scripts.verify).toContain("pnpm check && pnpm test");
     expect(scripts.verify).toContain("AGENTKIT_CHECK_PACKED_POSTGRES=1 pnpm pack:sdk");

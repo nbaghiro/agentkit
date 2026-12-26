@@ -13,7 +13,7 @@ Start with the SDK version, run ID, final status and error code. Use the scoped 
 | A scheduled job reports `unavailable` | Configure Temporal and a worker with matching queue, app name, schema and definitions. Check `docker compose ps` locally. The host port is 9406.                     |
 | UI hangs or emits no tokens           | Check SSE buffering and reconnect with the last event sequence. Durable work reports completed segments.                                                             |
 | `interrupted` or `unknown_outcome`    | Consult [recovery](deployment.md#3-recover-safely) and check downstream receipts before resubmission.                                                                |
-| Chromium is missing                   | Run `pnpm --filter @agentkit/tests exec playwright install chromium`.                                                                                                |
+| Browser binaries are missing          | Run `pnpm --filter @agentkit/tests exec playwright install chromium firefox webkit`.                                                                                 |
 | Local database connection refused     | Run `pnpm stack:up` and check port 9404. Release port conflicts before starting the stack.                                                                           |
 
 For test failures, run the narrowest reproduction from [the contributor guide](../../.github/CONTRIBUTING.md), then run `pnpm verify`.

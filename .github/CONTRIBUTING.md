@@ -8,7 +8,7 @@ Clone the repository with Git. Use a POSIX shell, Node 26, pnpm 10.33.2 and Dock
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm --filter @agentkit/tests exec playwright install chromium
+pnpm --filter @agentkit/tests exec playwright install chromium firefox webkit
 pnpm example minimal
 pnpm stack:up
 ```

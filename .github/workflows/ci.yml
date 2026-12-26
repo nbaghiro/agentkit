@@ -70,7 +70,7 @@ jobs:
             - run: pnpm install --frozen-lockfile
             - name: Start Postgres and Temporal
               run: pnpm stack:up
-            - run: pnpm --filter @agentkit/tests exec playwright install --with-deps chromium
+            - run: pnpm --filter @agentkit/tests exec playwright install --with-deps chromium firefox webkit
             - run: pnpm test:sdk
               env:
                   CI: "true"

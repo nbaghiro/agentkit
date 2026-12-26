@@ -20,7 +20,7 @@ jobs:
                   node-version: 26
                   cache: pnpm
             - run: pnpm install --frozen-lockfile
-            - run: pnpm --filter @agentkit/tests exec playwright install --with-deps chromium
+            - run: pnpm --filter @agentkit/tests exec playwright install --with-deps chromium firefox webkit
             - run: pnpm verify
             - run: node scripts/release.js "$GITHUB_REF_NAME"
             - name: Attach the verified archive

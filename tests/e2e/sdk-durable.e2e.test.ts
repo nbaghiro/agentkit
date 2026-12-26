@@ -220,7 +220,7 @@ it("dispatches through Temporal, expires a wait, and fires a scoped schedule", a
     }
 });
 
-it("recovers a killed worker using the original key and stops uncertain writes", async () => {
+it("recovers after two killed workers using the original key and stops uncertain writes", async () => {
     const { fork } = await import("node:child_process");
     const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
     const schema = "sdk_" + randomUUID().replaceAll("-", "");
@@ -230,7 +230,8 @@ it("recovers a killed worker using the original key and stops uncertain writes",
     const durable = temporal({ address: TEST_TEMPORAL_ADDRESS, taskQueue: schema });
     const retried: string[] = [];
     await pool.query(
-        `CREATE TABLE ${schema}.published(id text PRIMARY KEY, actor text, message text)`,
+        `CREATE TABLE ${schema}.published(id text PRIMARY KEY, actor text, message text);
+        CREATE TABLE ${schema}.attempts(agent text, id text, pid integer)`,
     );
     const model = "claude-sonnet-5-5";
     const endpoints = await Promise.all(
@@ -279,18 +280,21 @@ it("recovers a killed worker using the original key and stops uncertain writes",
         }),
     );
     const runtime = createRuntime({ store, durable, agents, scope });
-    const worker = fork(
-        new URL("../support/sdk-worker.ts", import.meta.url),
-        [schema, JSON.stringify(endpoints)],
-        {
-            execArgv: ["--conditions=agentkit-source"],
-            silent: true,
-        },
-    );
+    const launch = () =>
+        fork(
+            new URL("../support/sdk-worker.ts", import.meta.url),
+            [schema, JSON.stringify(endpoints)],
+            {
+                execArgv: ["--conditions=agentkit-source"],
+                silent: true,
+            },
+        );
+    let worker = launch();
     let log = "";
-    worker.stderr?.on("data", (chunk) => {
-        log += chunk;
-    });
+    function capture(chunk: Buffer) {
+        log += chunk.toString();
+    }
+    worker.stderr?.on("data", capture);
     try {
         const safe = runtime.run("safe", "post safe");
         const uncertain = runtime.run("uncertain", "post uncertain");
@@ -321,7 +325,42 @@ it("recovers a killed worker using the original key and stops uncertain writes",
             },
         ];
         expect(await published()).toEqual(receipts);
-        worker.kill("SIGKILL");
+        const kill = async () => {
+            const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
+            expect(worker.kill("SIGKILL")).toBe(true);
+            await exited;
+        };
+        const first = worker.pid;
+        await kill();
+        worker = launch();
+        worker.stderr?.on("data", capture);
+        const attempts = async () =>
+            (
+                await pool.query<{ agent: string; id: string; pid: number }>(
+                    `SELECT * FROM ${schema}.attempts ORDER BY agent,pid`,
+                )
+            ).rows;
+        await expect
+            .poll(
+                async () => {
+                    if (worker.exitCode !== null) throw new Error(log);
+                    return (await attempts()).some(
+                        (a) => a.pid === worker.pid && a.agent === "safe",
+                    );
+                },
+                { timeout: 55_000 },
+            )
+            .toBe(true);
+        await kill();
+        expect(await attempts()).toEqual(
+            expect.arrayContaining([
+                { agent: "safe", pid: first, id: receipts[0]!.id },
+                { agent: "safe", pid: worker.pid, id: receipts[0]!.id },
+                { agent: "uncertain", pid: first, id: receipts[1]!.id },
+            ]),
+        );
+        expect(await attempts()).toHaveLength(3);
+        expect(await published()).toEqual(receipts);
         const replacement = await createWorker(runtime);
         try {
             await replacement.worker.runUntil(async () => {
@@ -352,7 +391,7 @@ it("recovers a killed worker using the original key and stops uncertain writes",
         await pool.query("DROP SCHEMA \"" + schema + "\" CASCADE");
         await pool.end();
     }
-});
+}, 135_000);
 
 it("ends a run as failed when its job can't run, instead of leaving it running", async () => {
     const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
@@ -391,3 +430,93 @@ it("ends a run as failed when its job can't run, instead of leaving it running",
         await pool.end();
     }
 });
+
+it("routes 100 concurrent invoice jobs across two workers without mixing customers", async () => {
+    const schema = "sdk_" + randomUUID().replaceAll("-", "");
+    const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL, max: 16 });
+    const store = postgres({ pool, schema });
+    const options = { address: TEST_TEMPORAL_ADDRESS, taskQueue: schema };
+    const open = (identity: string) => {
+        const issue = workflow({
+            name: "invoice",
+            input: z.string(),
+            async run(ctx, invoice) {
+                return ctx.step(
+                    "issue",
+                    async () => {
+                        const ref = [ctx.workspace, ctx.user, invoice].join("/");
+                        await pool.query(`INSERT INTO ${schema}.invoices VALUES ($1,$2)`, [
+                            ref,
+                            identity,
+                        ]);
+                        return ref;
+                    },
+                    { retry: false },
+                );
+            },
+        });
+        const durable = temporal({
+            ...options,
+            worker: { identity, maxConcurrentActivityTaskExecutions: 4 },
+        });
+        const sdk = createRuntime({ store, durable, workflows: [issue] });
+        return {
+            sdk,
+            issue,
+            async close() {
+                await sdk.close();
+                await durable.close();
+            },
+        };
+    };
+    const client = open("gateway"),
+        east = open("east"),
+        west = open("west");
+    try {
+        await store.migrate();
+        await pool.query(`CREATE TABLE ${schema}.invoices(ref text,worker text)`);
+        const first = await createWorker(east.sdk);
+        try {
+            const second = await createWorker(west.sdk);
+            try {
+                await first.worker.runUntil(() =>
+                    second.worker.runUntil(async () => {
+                        const jobs = Array.from({ length: 100 }, (_, i) => ({
+                            workspace: "office-" + Math.floor(i / 10),
+                            user: "customer-" + (i % 10),
+                            invoice: "inv-" + i,
+                        }));
+                        const expected = await Promise.all(
+                            jobs.map(async ({ workspace, user, invoice }) => {
+                                const sdk = client.sdk.for({ workspace, user });
+                                const run = sdk.run(client.issue, invoice);
+                                const ref = [workspace, user, invoice].join("/");
+                                expect(await run.result).toMatchObject({
+                                    status: "done",
+                                    output: ref,
+                                });
+                                expect((await sdk.runs.get(run.id))?.result?.output).toBe(ref);
+                                return ref;
+                            }),
+                        );
+                        const { rows } = await pool.query<{ ref: string; worker: string }>(
+                            `SELECT * FROM ${schema}.invoices`,
+                        );
+                        expect(rows.map((r) => r.ref).sort()).toEqual(expected.sort());
+                        expect(new Set(rows.map((r) => r.worker))).toEqual(
+                            new Set(["east", "west"]),
+                        );
+                    }),
+                );
+            } finally {
+                await second.close();
+            }
+        } finally {
+            await first.close();
+        }
+    } finally {
+        await Promise.all([client.close(), east.close(), west.close()]);
+        await store.close();
+        await pool.end();
+    }
+}, 120_000);
