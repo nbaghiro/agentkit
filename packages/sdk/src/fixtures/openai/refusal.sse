@@ -1,0 +1,9 @@
+event: response.refusal.delta
+data: {"type":"response.refusal.delta","sequence_number":29,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"I can't help with that."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":30,"output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"refusal","refusal":"I can't help with that."}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":31,"response":{"id":"resp_1","object":"response","status":"completed","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"refusal","refusal":"I can't help with that."}]}],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":30},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":160}}}
+

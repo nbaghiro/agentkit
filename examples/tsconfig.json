@@ -1,0 +1,17 @@
+{
+    "extends": "../tsconfig.project.json",
+    "compilerOptions": {
+        "rootDir": ".",
+        "outDir": "../node_modules/.cache/tsbuild/examples",
+        "lib": ["ES2024", "DOM", "DOM.Iterable"]
+    },
+    "include": ["*.ts"],
+    "references": [
+        {
+            "path": "../packages/sdk"
+        },
+        {
+            "path": "../packages/sdk/src/react"
+        }
+    ]
+}

@@ -1,0 +1,23 @@
+{
+    "extends": "../../tsconfig.base.json",
+    "compilerOptions": {
+        "lib": ["ES2024", "DOM", "DOM.Iterable"],
+        "types": ["node"],
+        "rootDir": "src",
+        "outDir": "dist/esm",
+        "noEmit": false,
+        "declaration": true,
+        "rewriteRelativeImportExtensions": true,
+        "jsx": "react-jsx"
+    },
+    "include": ["src"],
+    "exclude": [
+        "src/**/*.test.ts",
+        "src/**/*.test.tsx",
+        "src/test-support.ts",
+        "src/fixtures",
+        "src/playground-cli.ts",
+        "src/catalog-check.ts",
+        "src/catalog-check-cli.ts"
+    ]
+}

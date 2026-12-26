@@ -1,0 +1,12 @@
+event: response.created
+data: {"type":"response.created","sequence_number":7,"response":{"id":"resp_1","status":"in_progress","output":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":8,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"I looked up order 42; it shipped."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I looked up order 42; it shipped.","annotations":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":10,"response":{"id":"resp_1","object":"response","status":"completed","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I looked up order 42; it shipped.","annotations":[]}]}],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":30},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":160}}}
+

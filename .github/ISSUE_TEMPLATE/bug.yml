@@ -1,0 +1,26 @@
+name: Bug report
+description: Reproduce an SDK problem using synthetic data.
+body:
+    - type: markdown
+      attributes:
+          value: "Report suspected vulnerabilities privately using SECURITY.md. Omit credentials and customer data."
+    - type: input
+      id: versions
+      attributes:
+          label: SDK version, Node version and platform
+      validations:
+          required: true
+    - type: textarea
+      id: reproduce
+      attributes:
+          label: Smallest reproduction
+          description: Include the adapter, driver, storage and steps to run it.
+      validations:
+          required: true
+    - type: textarea
+      id: result
+      attributes:
+          label: Expected and actual behavior
+          description: Include redacted error codes and relevant state.
+      validations:
+          required: true

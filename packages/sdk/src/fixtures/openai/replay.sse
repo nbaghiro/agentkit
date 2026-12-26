@@ -1,0 +1,12 @@
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","sequence_number":32,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Checking the order."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":33,"output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Checking the order."}],"encrypted_content":"OWN-SIGNATURE-enc-1"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":34,"output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_a1","name":"lookup","arguments":"{\"id\":\"42\"}","status":"completed"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":35,"response":{"id":"resp_1","object":"response","status":"completed","output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Checking the order."}],"encrypted_content":"OWN-SIGNATURE-enc-1"},{"type":"function_call","id":"fc_1","call_id":"call_a1","name":"lookup","arguments":"{\"id\":\"42\"}","status":"completed"}],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":30},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":160}}}
+

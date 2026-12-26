@@ -1,0 +1,394 @@
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { Pool } from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, onTestFinished, expect, it } from "vitest";
+import { z } from "zod";
+import {
+    agent,
+    createRuntime,
+    tool,
+    type Agent,
+    type Runtime,
+    type RuntimeConfig,
+} from "@agentkit/sdk";
+import { channel, handler, linq, optedOut, slack, web } from "@agentkit/sdk/channels";
+import { postgres } from "@agentkit/sdk/postgres";
+import { anthropic } from "@agentkit/sdk/anthropic";
+import { modelServer, type Exchange } from "../support/model-server.ts";
+import { createWorker, temporal } from "@agentkit/sdk/temporal";
+import { FakeLinqServer } from "../support/linq-server.ts";
+import {
+    FakeSlackServer,
+    type FakeSlackChannel,
+    type FakeSlackTeam,
+    type FakeSlackUser,
+} from "../support/slack-server.ts";
+import { TEST_TEMPORAL_ADDRESS } from "../support/stack.ts";
+import { serveApp } from "../support/sdk-channels.ts";
+
+const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+const schema = "sdk_" + randomUUID().replaceAll("-", "");
+const store = postgres({ pool, schema });
+const MAYA_PHONE = "+15550100100";
+const PAGER_SECRET = "pager-signing-secret";
+let linqFake: FakeLinqServer;
+let slackFake: FakeSlackServer;
+let app: Awaited<ReturnType<typeof serveApp>>;
+let team: FakeSlackTeam;
+let mayaSlack: FakeSlackUser;
+let general: FakeSlackChannel;
+let maya: { workspace: string; user: string };
+const runtimes: Runtime[] = [];
+
+beforeAll(async () => {
+    await store.migrate();
+    app = await serveApp();
+    linqFake = await FakeLinqServer.start({ webhookUrl: app.url + "/linq" });
+    slackFake = await FakeSlackServer.start();
+});
+afterAll(async () => {
+    await Promise.all(runtimes.splice(0).map((r) => r.close()));
+    await linqFake.close();
+    await slackFake.close();
+    await app.close();
+    await store.close();
+    await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await pool.end();
+});
+beforeEach(async () => {
+    linqFake.reset();
+    slackFake.reset();
+    slackFake.eventsUrl = app.url + "/slack";
+    slackFake.interactivityUrl = app.url + "/slack";
+    team = slackFake.addTeam("North");
+    mayaSlack = slackFake.addUser(team.id, "Maya Chen");
+    general = slackFake.addChannel(team.id, "general", { members: [mayaSlack.id] });
+    slackFake.invite(general.id, slackFake.install(team.id).botUserId);
+    // One person, whichever channel she writes from.
+    maya = { workspace: team.id, user: "maya-" + randomUUID().slice(0, 8) };
+    await pool.query(`DELETE FROM "${schema}".sdk_outbox`);
+});
+afterEach(async () => {
+    await Promise.all(runtimes.splice(0).map((r) => r.close()));
+});
+
+// A pager channel written against the Channel interface, with its own opt-out words.
+const paged: { text: string; notice: boolean }[] = [];
+function pagerSign(body: string) {
+    return createHmac("sha256", PAGER_SECRET).update(body).digest("hex");
+}
+const pager = channel<{ to: string }>({
+    name: "pager",
+    capabilities: {
+        format: "plain",
+        maxChars: 160,
+        maxButtons: 0,
+        layouts: false,
+        edit: false,
+        stream: false,
+        receivesFiles: false,
+        typing: false,
+        optOut: true,
+    },
+    keywords: { stop: ["halt"], start: ["resume"], help: ["what"] },
+    verify(request, body) {
+        const given = Buffer.from(request.headers.get("x-pager-signature") ?? "");
+        const expected = Buffer.from(pagerSign(body));
+        return given.length === expected.length && timingSafeEqual(given, expected);
+    },
+    async parse(_request, body) {
+        const page = z.object({ id: z.string(), from: z.string(), text: z.string() });
+        const { id, from, text } = page.parse(JSON.parse(body));
+        return [
+            {
+                type: "message",
+                id,
+                sender: from,
+                place: { to: from },
+                audience: "private",
+                addressed: true,
+                text,
+            },
+        ];
+    },
+    thread: (place) => place.to,
+    async send(message) {
+        paged.push({ text: message.text, notice: message.kind === "notice" });
+        return { ids: [String(paged.length)] };
+    },
+});
+async function page(text: string) {
+    const body = JSON.stringify({ id: randomUUID(), from: MAYA_PHONE, text });
+    return fetch(app.url + "/pager", {
+        method: "POST",
+        headers: { "x-pager-signature": pagerSign(body) },
+        body,
+    });
+}
+
+async function boot(steps: Exchange[], extra: Partial<RuntimeConfig> = {}) {
+    const name = "claude-sonnet-5-5";
+    const api = await modelServer("anthropic", name, steps);
+    onTestFinished(api.close);
+    const model = anthropic(name, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 });
+    const helper = agent({
+        name: "helper",
+        instructions: "Help.",
+        model,
+        tools: [
+            tool({
+                name: "post_update",
+                description: "Post once approved",
+                effect: "write",
+                input: z.object({ body: z.string() }),
+                async run({ body }) {
+                    return { posted: body };
+                },
+            }),
+        ],
+    });
+    const runtime = createRuntime({
+        agents: [helper],
+        store,
+        authorize: () => true,
+        channels: channels(),
+        ...extra,
+    });
+    runtimes.push(runtime);
+    mount(runtime, helper);
+    return { api, runtime, helper };
+}
+function channels() {
+    return [
+        linq({ token: linqFake.apiKey, secret: linqFake.webhookSecret, url: linqFake.baseUrl }),
+        slack({
+            token: (id) => slackFake.installFor(id)?.token ?? "",
+            secret: slackFake.signingSecret,
+            url: slackFake.apiUrl,
+            stream: false,
+        }),
+        pager,
+        web(),
+    ];
+}
+function mount(runtime: Runtime, helper: Agent<string>) {
+    const identify = async () => maya;
+    app.mount("/linq", handler(runtime, "linq", { agent: helper, identify }));
+    app.mount("/slack", handler(runtime, "slack", { agent: helper, identify }));
+    app.mount("/pager", handler(runtime, "pager", { agent: helper, identify }));
+    app.mount(
+        "/web-own",
+        handler(runtime, "web", {
+            agent: helper,
+            threads: "own",
+            identify: async (r) => (r.headers.get("x-user") ? maya : null),
+        }),
+    );
+    app.mount(
+        "/web",
+        handler(runtime, "web", {
+            agent: helper,
+            identify: async (r) => (r.headers.get("x-user") ? maya : null),
+        }),
+    );
+}
+const texts = () => linqFake.sendsTo(MAYA_PHONE).map((s) => s.text);
+const pending = async () =>
+    (
+        await pool.query<{ attempts: number }>(`SELECT attempts FROM "${schema}".sdk_outbox`)
+    ).rows.map((r) => r.attempts);
+// Makes what the outbox holds due now, as if its retry time had come.
+const due = () => pool.query(`UPDATE "${schema}".sdk_outbox SET next_at = now()`);
+const posted = (text: string) =>
+    expect.poll(() => slackFake.posts().map((p) => p.text), { timeout: 5000 }).toContain(text);
+const webPost = (path: string, body: object) =>
+    fetch(app.url + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-user": "maya" },
+        body: JSON.stringify(body),
+    });
+
+it("tries a failed send again from the outbox and delivers it", async () => {
+    const { runtime } = await boot([{ prompt: "hello", reply: "Retried and sent." }]);
+    linqFake.failNextSends({ status: 503 });
+    await linqFake.inbound(MAYA_PHONE, "hello");
+    await expect.poll(pending).toEqual([1]);
+    expect(texts()).toEqual([]);
+    await runtime.close();
+    await due();
+    // A restarted runtime sweeps the outbox at once.
+    await boot([]);
+    await expect.poll(pending).toEqual([]);
+    expect(texts()).toEqual(["Retried and sent."]);
+});
+
+it("drops or holds a reply with beforeSend, and never holds a notice", async () => {
+    let decision: "send" | "drop" | { holdUntil: Date } = "drop";
+    const decisions: string[] = [];
+    const beforeSend = async () => {
+        decisions.push(typeof decision === "string" ? decision : "hold");
+        return decision;
+    };
+    const { runtime, api } = await boot(
+        [
+            { prompt: "first", reply: "Dropped." },
+            { prompt: "second", reply: "Held." },
+        ],
+        { beforeSend },
+    );
+    await linqFake.inbound(MAYA_PHONE, "first");
+    await expect.poll(() => decisions).toEqual(["drop"]);
+    expect(api.requests).toHaveLength(1);
+    await linqFake.inbound(MAYA_PHONE, "HELP");
+    await expect.poll(texts).toEqual(["Reply STOP to stop messages, START to start them again."]);
+    await expect.poll(pending).toEqual([]);
+    decision = { holdUntil: new Date(Date.now() + 3_600_000) };
+    await linqFake.inbound(MAYA_PHONE, "second");
+    await expect.poll(() => decisions).toEqual(["drop", "hold"]);
+    await expect
+        .poll(
+            async () =>
+                (await pool.query(`SELECT 1 FROM "${schema}".sdk_outbox WHERE next_at > now()`))
+                    .rowCount,
+        )
+        .toBe(1);
+    // A hold isn't a failed attempt.
+    await expect.poll(pending).toEqual([0]);
+    await runtime.close();
+    decision = "send";
+    await due();
+    await boot([], { beforeSend });
+    await expect.poll(texts).toContain("Held.");
+    await expect.poll(pending).toEqual([]);
+    expect(decisions).toEqual(["drop", "hold", "send"]);
+    expect(texts()).not.toContain("Dropped.");
+});
+
+it("keeps a Slack thread out of the web handler", async () => {
+    const { runtime } = await boot([
+        { prompt: "hello", reply: "In Slack." },
+        { prompt: "from the page", forbid: ["In Slack."], reply: "On the page." },
+        { prompt: "from the page", forbid: ["In Slack."], reply: "Also the page." },
+    ]);
+    const { ts } = await slackFake.mention(mayaSlack.id, general.id, "hello");
+    await posted("In Slack.");
+    const slackThread = `slack:${team.id}:${general.id}:${ts}`;
+    const before = await runtime.for(maya).threads.messages(slackThread);
+    for (const path of ["/web/messages", "/web-own/messages"]) {
+        const answer = await webPost(path, { thread: slackThread, text: "from the page" });
+        expect(answer.status).toBe(200);
+    }
+    expect(await runtime.for(maya).threads.messages(slackThread)).toEqual(before);
+    expect((await runtime.for(maya).threads.get("web:" + slackThread))?.channel).toBe("web");
+    expect(slackFake.posts().map((p) => p.text)).toEqual(["In Slack."]);
+    const pressed = await webPost("/web/actions", {
+        thread: slackThread,
+        widget: "order",
+        action: "cancel",
+    });
+    expect(pressed.status).toBe(400);
+});
+
+it("answers on the page when the page continues a person's SMS thread", async () => {
+    const { runtime } = await boot([
+        { prompt: "start by text", reply: "By text." },
+        {
+            prompt: "now on the page",
+            check: (b) => expect(JSON.stringify(b.messages)).toContain("By text."),
+            reply: "On the page.",
+        },
+    ]);
+    await linqFake.inbound(MAYA_PHONE, "start by text");
+    await expect.poll(texts).toEqual(["By text."]);
+    const thread = "linq:" + linqFake.chatFor(MAYA_PHONE).id;
+    const answer = await webPost("/web-own/messages", { thread, text: "now on the page" });
+    expect(await answer.json()).toMatchObject({ thread, result: { text: "On the page." } });
+    await expect.poll(pending).toEqual([]);
+    expect(texts()).toEqual(["By text."]);
+    const said = (await runtime.for(maya).threads.messages(thread)).map((m) => m.text);
+    expect(said).toEqual(["start by text", "By text.", "now on the page", "On the page."]);
+});
+
+it("reads opt-out on any channel that declares it, per channel, and Slack ignores STOP", async () => {
+    paged.length = 0;
+    const { runtime, api } = await boot([
+        { prompt: "STOP", reply: "Slack still hears you." },
+        { prompt: "ping", reply: "Paged back." },
+    ]);
+    expect((await page("Halt.")).status).toBe(200);
+    expect(await optedOut(runtime, maya, "pager")).toBe(true);
+    await page("anyone there?");
+    await page("what");
+    await expect
+        .poll(() => paged)
+        .toEqual([
+            { text: "You won't get more messages. Reply START to start again.", notice: true },
+            { text: "Reply STOP to stop messages, START to start them again.", notice: true },
+        ]);
+    expect(api.requests).toHaveLength(0);
+    await linqFake.inbound(MAYA_PHONE, "STOP");
+    expect(await optedOut(runtime, maya, "linq")).toBe(true);
+    // Neither opt-out silences Slack, which has none, so STOP there is a message.
+    await slackFake.mention(mayaSlack.id, general.id, "STOP");
+    await posted("Slack still hears you.");
+    expect(await optedOut(runtime, maya, "slack")).toBe(false);
+    await page("resume");
+    await page("ping");
+    await expect.poll(() => paged.at(-1)?.text).toBe("Paged back.");
+    expect(await optedOut(runtime, maya, "linq")).toBe(true);
+    const unsigned = await fetch(app.url + "/pager", { method: "POST", body: "{}" });
+    expect(unsigned.status).toBe(401);
+});
+
+it("keeps a durable run's Slack approval across a restart and finishes it on Temporal", async () => {
+    const taskQueue = schema + "-slack";
+    const options = { address: TEST_TEMPORAL_ADDRESS, taskQueue };
+    async function phase(step: Exchange, work: () => Promise<void>) {
+        const client = temporal(options);
+        const driver = temporal(options);
+        const front = await boot([], { durable: client });
+        const back = await boot([step], { durable: driver });
+        // Webhooks reach the front runtime; the worker's runtime runs the model.
+        mount(front.runtime, front.helper);
+        const host = await createWorker(back.runtime);
+        try {
+            await host.worker.runUntil(work);
+        } finally {
+            await host.close();
+            await front.runtime.close();
+            await back.runtime.close();
+            await client.close();
+            await driver.close();
+        }
+    }
+    let card = { channel: "", ts: "" };
+    await phase(
+        {
+            prompt: "post it durably",
+            reply: { id: "post1", name: "post_update", input: { body: "Durable" } },
+        },
+        async () => {
+            await slackFake.mention(mayaSlack.id, general.id, "post it durably");
+            const found = await slackFake.waitForPost(
+                (p) => p.blocks.some((b) => b.type === "actions"),
+                15_000,
+            );
+            card = { channel: found.channel, ts: found.ts };
+        },
+    );
+    await phase(
+        {
+            result: { id: "post1", content: { posted: "Durable" } },
+            reply: "Posted after the restart.",
+        },
+        async () => {
+            const click = await slackFake.click(mayaSlack.id, card, "Approve");
+            expect(click.status).toBe(200);
+            await expect
+                .poll(() => slackFake.posts().map((p) => p.text), { timeout: 15_000 })
+                .toContain("Posted after the restart.");
+            await expect
+                .poll(() => JSON.stringify(slackFake.messages(card.channel)), { timeout: 15_000 })
+                .toContain("Approved.");
+        },
+    );
+});

@@ -1,0 +1,12 @@
+event: response.created
+data: {"type":"response.created","sequence_number":16,"response":{"id":"resp_1","status":"in_progress","output":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"Order 42 shi"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":18,"output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Order 42 shi","annotations":[]}]}}
+
+event: response.incomplete
+data: {"type":"response.incomplete","sequence_number":19,"response":{"id":"resp_1","object":"response","status":"incomplete","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Order 42 shi","annotations":[]}]}],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":30},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":160,"cost_in_usd_ticks":4200000},"incomplete_details":{"reason":"max_output_tokens"}}}
+

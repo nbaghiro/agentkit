@@ -1,0 +1,2 @@
+data: {"candidates":[{"content":{"role":"model","parts":[]},"index":0,"finishReason":"PROHIBITED_CONTENT"}],"modelVersion":"gemini-4-neon","responseId":"r1","usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":20,"candidatesTokenCount":28,"thoughtsTokenCount":12,"totalTokenCount":160}}
+

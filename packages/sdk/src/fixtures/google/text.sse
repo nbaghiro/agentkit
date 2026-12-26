@@ -1,0 +1,6 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Order 42 "}]},"index":0}],"modelVersion":"gemini-4-neon","responseId":"r1"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"shipped on Monday."}]},"index":0}],"modelVersion":"gemini-4-neon","responseId":"r1"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"text-sig"}]},"index":0,"finishReason":"STOP"}],"modelVersion":"gemini-4-neon","responseId":"r1","usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":20,"candidatesTokenCount":28,"thoughtsTokenCount":12,"totalTokenCount":160}}
+

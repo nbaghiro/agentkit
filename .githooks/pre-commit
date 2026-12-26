@@ -1,0 +1,22 @@
+#!/bin/sh
+# Checks the commit before it is made: formatting, lint, strict types and the repository policy
+# tests. The checks read the working tree, so the working tree has to be exactly what is staged.
+# Postgres and Temporal suites stay in CI. Set up once per clone with `pnpm hooks:install`.
+set -eu
+
+if ! git diff --quiet; then
+    echo "pre-commit: some changes are not staged, so the checks would not see the commit." >&2
+    echo "Stage them, or set them aside, then commit again:" >&2
+    git diff --name-only | sed 's/^/  /' >&2
+    exit 1
+fi
+untracked=$(git ls-files --others --exclude-standard)
+if [ -n "$untracked" ]; then
+    echo "pre-commit: untracked files would be checked but not committed:" >&2
+    echo "$untracked" | sed 's/^/  /' >&2
+    echo "Add them, ignore them or move them, then commit again." >&2
+    exit 1
+fi
+
+pnpm check
+pnpm test:repo

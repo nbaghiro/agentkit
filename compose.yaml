@@ -1,0 +1,54 @@
+name: agentkit
+
+services:
+    postgres:
+        image: postgres:17
+        network_mode: bridge
+        environment:
+            POSTGRES_DB: agentkit
+            POSTGRES_USER: agentkit
+            POSTGRES_PASSWORD: agentkit
+            TZ: UTC
+            PGTZ: UTC
+        ports:
+            - "127.0.0.1:9404:5432"
+        volumes:
+            - sdk_postgres_data:/var/lib/postgresql/data
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U agentkit -d agentkit"]
+            interval: 5s
+            timeout: 5s
+            retries: 10
+
+    temporal:
+        image: temporalio/temporal:1.5.1
+        network_mode: bridge
+        command:
+            - server
+            - start-dev
+            - --ip
+            - 0.0.0.0
+            - --ui-port
+            - "8233"
+            - --db-filename
+            - /data/temporal.db
+            - --dynamic-config-value
+            - matching.numTaskqueueReadPartitions=1
+            - --dynamic-config-value
+            - matching.numTaskqueueWritePartitions=1
+        user: root
+        ports:
+            - "127.0.0.1:9406:7233"
+            - "127.0.0.1:9407:8233"
+        volumes:
+            - sdk_temporal_data:/data
+        healthcheck:
+            test:
+                ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+            interval: 5s
+            timeout: 5s
+            retries: 20
+
+volumes:
+    sdk_postgres_data:
+    sdk_temporal_data:

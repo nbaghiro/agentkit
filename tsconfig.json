@@ -1,0 +1,20 @@
+{
+    "files": [],
+    "references": [
+        {
+            "path": "./tests"
+        },
+        {
+            "path": "./tsconfig.tools.json"
+        },
+        {
+            "path": "./packages/sdk"
+        },
+        {
+            "path": "./packages/sdk/src/react"
+        },
+        {
+            "path": "./examples"
+        }
+    ]
+}

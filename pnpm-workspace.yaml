@@ -1,0 +1,9 @@
+packages:
+    - "packages/*"
+    - "tests"
+    - "examples"
+
+onlyBuiltDependencies:
+    - esbuild
+    - "@swc/core"
+    - protobufjs

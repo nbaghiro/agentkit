@@ -1,0 +1,47 @@
+{
+    "name": "agentkit",
+    "private": true,
+    "license": "MIT",
+    "type": "module",
+    "packageManager": "pnpm@10.33.2",
+    "engines": {
+        "node": ">=26"
+    },
+    "prettier": "./prettier.config.json",
+    "scripts": {
+        "format": "prettier --write .",
+        "format:check": "prettier --check .",
+        "lint": "eslint . --max-warnings 0",
+        "typecheck": "tsc -b",
+        "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm docs:check",
+        "verify": "pnpm stack:up && pnpm check && pnpm test && AGENTKIT_CHECK_PACKED_POSTGRES=1 pnpm pack:sdk && pnpm release:check",
+        "stack:up": "docker compose up -d --wait",
+        "stack:down": "docker compose down",
+        "test": "pnpm test:repo && pnpm test:sdk",
+        "test:repo": "vitest run --project repo",
+        "hooks:install": "git config core.hooksPath .githooks",
+        "test:unit": "vitest run --project unit",
+        "test:e2e": "vitest run --project e2e",
+        "pack:sdk": "SDK_PACK_DIR=\"$PWD/packages/sdk/dist/release\" sh scripts/check-sdk.sh",
+        "playground": "node packages/sdk/src/playground-cli.ts",
+        "catalog:check": "node packages/sdk/src/catalog-check-cli.ts",
+        "models:live": "AGENTKIT_LIVE=1 pnpm test:unit packages/sdk/src/live.test.ts",
+        "test:sdk": "vitest run --project unit --project e2e --coverage",
+        "example": "node scripts/example.js",
+        "test:examples": "pnpm test:e2e tests/e2e/examples.e2e.test.ts",
+        "docs:check": "node scripts/docs.js",
+        "release:check": "node scripts/release.js"
+    },
+    "devDependencies": {
+        "@eslint/js": "^10.0.1",
+        "@types/node": "^26.0.0",
+        "@vitest/coverage-v8": "^5.1.2",
+        "eslint": "^10.14.0",
+        "eslint-plugin-react-hooks": "^7.0.0",
+        "globals": "^17.14.0",
+        "prettier": "^3.9.10",
+        "typescript": "~6.0.3",
+        "typescript-eslint": "^8.72.1",
+        "vitest": "^5.1.2"
+    }
+}

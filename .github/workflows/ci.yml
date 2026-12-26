@@ -1,0 +1,82 @@
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+jobs:
+    check:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 26
+                  cache: pnpm
+            - run: pnpm install --frozen-lockfile
+            - run: pnpm check
+            - run: pnpm test:repo
+              env:
+                  CI: "true"
+            - name: The hook rejects a commit with unstaged changes
+              run: |
+                  git config user.email ci@example.invalid
+                  git config user.name CI
+                  echo "// unstaged" >> packages/sdk/src/runtime.ts
+                  if sh .githooks/pre-commit 2> hook.err; then exit 1; fi
+                  grep -q "not staged" hook.err
+                  rm hook.err
+                  git checkout -- packages/sdk/src/runtime.ts
+
+    # The packed SDK, installed with no workspace links, on the workspace's Node and on the oldest
+    # Node the package declares.
+    sdk-package:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 24
+            - name: Keep Node 24 for the consumer
+              run: echo "NODE_24=$(which node)" >> "$GITHUB_ENV"
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 26
+                  cache: pnpm
+            - run: pnpm install --frozen-lockfile
+            - name: Pack and run the consumer on Node 26
+              run: sh scripts/check-sdk.sh
+            - name: Pack and run the consumer on Node 24
+              run: SDK_CONSUMER_NODE="$NODE_24" sh scripts/check-sdk.sh
+
+    e2e:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 26
+                  cache: pnpm
+            - run: pnpm install --frozen-lockfile
+            - name: Start Postgres and Temporal
+              run: pnpm stack:up
+            - run: pnpm --filter @agentkit/tests exec playwright install --with-deps chromium
+            - run: pnpm test:sdk
+              env:
+                  CI: "true"
+            - name: Verify the installed SDK against the consumer database
+              run: sh scripts/check-sdk.sh
+              env:
+                  AGENTKIT_CHECK_PACKED_POSTGRES: "1"
+            - if: failure()
+              run: docker compose logs --tail 200

@@ -1,0 +1,9 @@
+{
+    "status": 503,
+    "body": {
+        "error": {
+            "message": "No instances available",
+            "code": 503
+        }
+    }
+}

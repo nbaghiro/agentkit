@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Checking the order.","thought":true}]},"index":0}],"modelVersion":"gemini-4-neon","responseId":"r1"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-1","name":"lookup","args":{"id":"42"}},"thoughtSignature":"OWN-SIGNATURE-1"}]},"index":0,"finishReason":"STOP"}],"modelVersion":"gemini-4-neon","responseId":"r1","usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":20,"candidatesTokenCount":28,"thoughtsTokenCount":12,"totalTokenCount":160}}
+

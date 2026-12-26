@@ -1,0 +1,17 @@
+{
+    "extends": "../tsconfig.project.json",
+    "compilerOptions": {
+        "rootDir": ".",
+        "outDir": "../node_modules/.cache/tsbuild/tests"
+    },
+    "include": ["**/*.ts"],
+    "exclude": ["node_modules", "support/stack.ts"],
+    "references": [
+        {
+            "path": "../tsconfig.tools.json"
+        },
+        {
+            "path": "../packages/sdk"
+        }
+    ]
+}

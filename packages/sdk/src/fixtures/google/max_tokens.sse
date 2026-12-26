@@ -1,0 +1,2 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Order 42 shi"}]},"index":0,"finishReason":"MAX_TOKENS"}],"modelVersion":"gemini-4-neon","responseId":"r1","usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":20,"candidatesTokenCount":28,"thoughtsTokenCount":12,"totalTokenCount":160}}
+
