@@ -6,8 +6,8 @@
     "type": "module",
     "dependencies": {
         "@agentkit/sdk": "workspace:*",
-        "@temporalio/client": "^1.27.0",
-        "@temporalio/worker": "^1.27.0",
+        "@temporalio/client": "^1.28.0",
+        "@temporalio/worker": "^1.28.0",
         "pg": "^8.23.1",
         "react": "^19.3.1",
         "react-dom": "^19.3.1",
