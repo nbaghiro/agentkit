@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ChatEvent } from "../channels/outbound.ts";
+import type { ChatEvent } from "../../../sdk/src/channels/outbound.ts";
 import {
     chatReducer,
     findWidget,
@@ -7,7 +7,7 @@ import {
     type ChatAction,
     type ChatResult,
     type ChatState,
-} from "./state.ts";
+} from "../../../sdk/src/react/state.ts";
 
 const RUN = "run_1";
 let seq = 0;

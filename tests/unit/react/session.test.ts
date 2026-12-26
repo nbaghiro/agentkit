@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createChatSession, type ChatOptions } from "./session.ts";
-import { CHAT_UNREACHABLE, findWidget } from "./state.ts";
+import { createChatSession, type ChatOptions } from "../../../sdk/src/react/session.ts";
+import { CHAT_UNREACHABLE, findWidget } from "../../../sdk/src/react/state.ts";
 
 type Call = { url: string; init: RequestInit };
 type Reply = Response | (() => Response | Promise<Response>) | Error;

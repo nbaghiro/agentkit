@@ -15,10 +15,10 @@ import {
     type Durable,
     type Schedule,
     type Store,
-} from "../runtime.ts";
-import { postgres } from "../storage/postgres.ts";
-import { newRunId, type RunId } from "../storage/store.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
+} from "../../../sdk/src/runtime.ts";
+import { postgres } from "../../../sdk/src/storage/postgres.ts";
+import { newRunId, type RunId } from "../../../sdk/src/storage/store.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 
 const scope = { workspace: "w", user: "maya" };
 const schema = "sdk_flow_" + randomUUID().replaceAll("-", "");

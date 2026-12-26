@@ -44,7 +44,7 @@ const SOURCE_ONLY = [
 
 // The files the test overrides cover, repeated here so relaxing a rule for more files takes a
 // change to this list as well as to eslint.config.js.
-const TEST_FILES = ["**/*.test.{ts,tsx}", "tests/**/*.{ts,tsx}", "sdk/src/**/test-support.ts"];
+const TEST_FILES = ["tests/**/*.{ts,tsx}"];
 
 describe("the lint policy", () => {
     it("lints every TypeScript file with every rule, relaxing only the listed ones in tests", async () => {

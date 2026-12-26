@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { messagesOf, openaiCompatible } from "./compatible.ts";
-import { openrouter } from "./openrouter.ts";
-import { ollama } from "./ollama.ts";
-import { providerContract } from "../testing.ts";
+import { messagesOf, openaiCompatible } from "../../../sdk/src/providers/compatible.ts";
+import { openrouter } from "../../../sdk/src/providers/openrouter.ts";
+import { ollama } from "../../../sdk/src/providers/ollama.ts";
+import { providerContract } from "../../../sdk/src/testing.ts";
 import { fixtures, target } from "./test-support.ts";
-import type { ModelChunk, ModelRequest } from "../core/engine.ts";
+import type { ModelChunk, ModelRequest } from "../../../sdk/src/core/engine.ts";
 
 const serveRouter = fixtures("openrouter");
 const serveOllama = fixtures("ollama");

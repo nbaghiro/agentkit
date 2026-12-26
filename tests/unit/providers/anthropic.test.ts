@@ -1,9 +1,9 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it } from "vitest";
-import { anthropic, missingModule } from "./anthropic.ts";
-import { ModelError } from "../core/errors.ts";
-import { providerContract, type Scenario } from "../testing.ts";
-import type { ModelChunk, ModelRequest } from "../core/engine.ts";
+import { anthropic, missingModule } from "../../../sdk/src/providers/anthropic.ts";
+import { ModelError } from "../../../sdk/src/core/errors.ts";
+import { providerContract, type Scenario } from "../../../sdk/src/testing.ts";
+import type { ModelChunk, ModelRequest } from "../../../sdk/src/core/engine.ts";
 
 type Body = Record<string, unknown>;
 function fake(reply: Partial<Anthropic.Message> | Error, deltas: string[] = []) {

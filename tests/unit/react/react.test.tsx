@@ -1,7 +1,7 @@
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { FilledCard } from "../channels/widgets.ts";
-import { Chat, ChatView, builtInWidgets } from "./Chat.tsx";
+import type { FilledCard } from "../../../sdk/src/channels/widgets.ts";
+import { Chat, ChatView, builtInWidgets } from "../../../sdk/src/react/Chat.tsx";
 import {
     CardView,
     Composer,
@@ -11,10 +11,15 @@ import {
     runButton,
     type MessageProps,
     type WidgetProps,
-} from "./primitives.tsx";
-import { initialChatState, type ChatItem, type ChatState, type ChatWidget } from "./state.ts";
-import { defaultTheme, themeVariables } from "./theme.ts";
-import { useChat, type ChatController } from "./use-chat.ts";
+} from "../../../sdk/src/react/primitives.tsx";
+import {
+    initialChatState,
+    type ChatItem,
+    type ChatState,
+    type ChatWidget,
+} from "../../../sdk/src/react/state.ts";
+import { defaultTheme, themeVariables } from "../../../sdk/src/react/theme.ts";
+import { useChat, type ChatController } from "../../../sdk/src/react/use-chat.ts";
 
 const card: FilledCard = {
     title: "Order 42",

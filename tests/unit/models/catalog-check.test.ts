@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { catalog } from "./catalog.ts";
-import { compare } from "./catalog-check.ts";
+import { catalog } from "../../../sdk/src/models/catalog.ts";
+import { compare } from "../../../sdk/src/models/catalog-check.ts";
 
 describe("catalog:check", () => {
     it("lists price, limit and listing differences without changing the catalog", () => {

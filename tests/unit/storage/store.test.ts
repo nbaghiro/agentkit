@@ -10,8 +10,8 @@ import {
     type RunRecord,
     type Store,
     type Wait,
-} from "./store.ts";
-import { postgres } from "./postgres.ts";
+} from "../../../sdk/src/storage/store.ts";
+import { postgres } from "../../../sdk/src/storage/postgres.ts";
 
 const url = process.env.TEST_DATABASE_URL;
 const schema = "sdk_test_" + randomUUID().replaceAll("-", "");
@@ -716,8 +716,8 @@ it("serializes turns and memory writes across two PostgreSQL pools", async () =>
     const peer = new Pool({ connectionString: url });
     const other = postgres({ pool: peer, schema });
     try {
-        const { createRuntime, agent } = await import("../runtime.ts");
-        const { scriptedModel } = await import("../testing.ts");
+        const { createRuntime, agent } = await import("../../../sdk/src/runtime.ts");
+        const { scriptedModel } = await import("../../../sdk/src/testing.ts");
         const model = scriptedModel(["first", "second"]);
         const a = agent({
             name: "inbox",

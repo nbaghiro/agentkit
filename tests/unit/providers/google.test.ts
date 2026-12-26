@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { google } from "./google.ts";
-import { providerContract } from "../testing.ts";
+import { google } from "../../../sdk/src/providers/google.ts";
+import { providerContract } from "../../../sdk/src/testing.ts";
 import { fixtures, target } from "./test-support.ts";
-import type { ModelChunk, ModelRequest } from "../core/engine.ts";
+import type { ModelChunk, ModelRequest } from "../../../sdk/src/core/engine.ts";
 
 const serve = fixtures("google");
 const request: ModelRequest = {

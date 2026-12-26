@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { openai } from "./openai.ts";
-import { xai } from "./xai.ts";
-import { catalog, costOf } from "../models/catalog.ts";
-import { providerContract } from "../testing.ts";
+import { openai } from "../../../sdk/src/providers/openai.ts";
+import { xai } from "../../../sdk/src/providers/xai.ts";
+import { catalog, costOf } from "../../../sdk/src/models/catalog.ts";
+import { providerContract } from "../../../sdk/src/testing.ts";
 import { fixtures, target } from "./test-support.ts";
-import type { ModelChunk, ModelRequest } from "../core/engine.ts";
+import type { ModelChunk, ModelRequest } from "../../../sdk/src/core/engine.ts";
 
 const serveOpenAI = fixtures("openai");
 const serveXai = fixtures("xai");

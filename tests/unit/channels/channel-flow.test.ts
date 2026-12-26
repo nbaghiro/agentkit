@@ -1,10 +1,10 @@
 import { createHmac } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
-import { handler, linq, slack, web, type Receipt } from "./channels.ts";
-import { messagesOf } from "../providers/compatible.ts";
-import { contentsOf } from "../providers/google.ts";
-import { inputOf } from "../providers/responses.ts";
+import { handler, linq, slack, web, type Receipt } from "../../../sdk/src/channels/channels.ts";
+import { messagesOf } from "../../../sdk/src/providers/compatible.ts";
+import { contentsOf } from "../../../sdk/src/providers/google.ts";
+import { inputOf } from "../../../sdk/src/providers/responses.ts";
 import {
     agent,
     askUser,
@@ -15,8 +15,8 @@ import {
     widget,
     type Delivery,
     type Message,
-} from "../runtime.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
+} from "../../../sdk/src/runtime.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 
 const scope = { workspace: "work", user: "maya" };
 const url = "http://localhost";

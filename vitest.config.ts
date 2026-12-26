@@ -29,7 +29,7 @@ export default {
             {
                 test: {
                     name: "unit",
-                    include: ["sdk/src/**/*.test.{ts,tsx}"],
+                    include: ["tests/unit/**/*.test.{ts,tsx}"],
                     testTimeout: 15_000,
                     hookTimeout: 30_000,
                     ...database(),
@@ -50,7 +50,7 @@ export default {
         coverage: {
             provider: "v8",
             include: ["sdk/src/**/*.{ts,tsx}"],
-            exclude: ["**/*.test.{ts,tsx}", "sdk/src/index.ts", "**/*-cli.ts"],
+            exclude: ["**/*-cli.ts"],
             thresholds: { lines: 90 },
             reporter: ["text-summary", "html"],
             reportsDirectory: "node_modules/.cache/sdk-coverage",

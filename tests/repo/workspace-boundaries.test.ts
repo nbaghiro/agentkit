@@ -76,8 +76,11 @@ describe("imports across the workspace", () => {
                     const target = path.normalize(path.join(path.dirname(file), specifier));
                     // The repository checks read the root's own config, which is theirs to read.
                     const rootConfig = file.startsWith("tests/repo/") && !target.includes("/");
+                    const unitSource =
+                        file.startsWith("tests/unit/") && target.startsWith("sdk/src/");
                     if (
                         owner !== "." &&
+                        !unitSource &&
                         !rootConfig &&
                         !target.startsWith(owner + "/") &&
                         target !== owner

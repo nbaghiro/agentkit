@@ -12,10 +12,10 @@ import {
     type ModelProvider,
     type RunEvent,
     type Store,
-} from "../runtime.ts";
-import { handler } from "../channels/channels.ts";
-import { postgres } from "../storage/postgres.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
+} from "../../../sdk/src/runtime.ts";
+import { handler } from "../../../sdk/src/channels/channels.ts";
+import { postgres } from "../../../sdk/src/storage/postgres.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 
 const scope = { workspace: "w", user: "maya" };
 const lee = { workspace: "w", user: "lee" };

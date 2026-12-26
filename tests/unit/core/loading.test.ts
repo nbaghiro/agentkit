@@ -12,10 +12,10 @@ import {
     type Durable,
     type ModelProvider,
     type Scope,
-} from "../runtime.ts";
-import { guard } from "../storage/records.ts";
-import { newRunId } from "../storage/store.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
+} from "../../../sdk/src/runtime.ts";
+import { guard } from "../../../sdk/src/storage/records.ts";
+import { newRunId } from "../../../sdk/src/storage/store.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 
 const maya = { workspace: "work", user: "maya" };
 const lee = { workspace: "work", user: "lee" };

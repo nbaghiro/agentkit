@@ -1,12 +1,19 @@
 import { createHmac } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
-import { agent, createRuntime, memoryStore, tool, widget, type Delivery } from "../runtime.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
-import { ModelError } from "../core/errors.ts";
-import { channel, handler, linq, optedOut, slack } from "./channels.ts";
-import type { Actor } from "../core/engine.ts";
-import { demo } from "../playground.ts";
+import {
+    agent,
+    createRuntime,
+    memoryStore,
+    tool,
+    widget,
+    type Delivery,
+} from "../../../sdk/src/runtime.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
+import { ModelError } from "../../../sdk/src/core/errors.ts";
+import { channel, handler, linq, optedOut, slack } from "../../../sdk/src/channels/channels.ts";
+import type { Actor } from "../../../sdk/src/core/engine.ts";
+import { demo } from "../../../sdk/src/playground.ts";
 
 const scope = { workspace: "work", user: "maya" };
 const url = "http://localhost";

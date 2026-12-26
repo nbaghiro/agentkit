@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { ChatEvent } from "../channels/outbound.ts";
+import type { ChatEvent } from "../../../sdk/src/channels/outbound.ts";
 import {
     createSseParser,
     isChatEvent,
     parseChatEvent,
     readChatEvents,
     type ServerSentEvent,
-} from "./stream.ts";
+} from "../../../sdk/src/react/stream.ts";
 
 function body(chunks: string[]): ReadableStream<Uint8Array> {
     const encoder = new TextEncoder();

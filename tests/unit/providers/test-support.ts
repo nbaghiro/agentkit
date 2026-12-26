@@ -1,14 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { ContractTarget, Scenario } from "../testing.ts";
-import type { ModelProvider } from "../core/engine.ts";
-import type { Fetch } from "./wire.ts";
+import type { ContractTarget, Scenario } from "../../../sdk/src/testing.ts";
+import type { ModelProvider } from "../../../sdk/src/core/engine.ts";
+import type { Fetch } from "../../../sdk/src/providers/wire.ts";
 
 // Serves an adapter's fixtures in place of the provider's API. Call one of a scenario gets
 // `<scenario>.sse` (a stream) or `<scenario>.json` ({ status, body }); later calls get
 // `text.sse`, the plain answer. "abort" streams nothing until the signal aborts.
 export function fixtures(provider: string) {
-    const dir = path.join(import.meta.dirname, "fixtures", provider);
+    const dir = path.join(import.meta.dirname, "../../fixtures", provider);
     return (scenario: string) => {
         const bodies: string[] = [];
         const urls: string[] = [];
