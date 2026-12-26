@@ -1,16 +1,10 @@
-import { existsSync, globSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, globSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
 const read = (file) => readFileSync(file, "utf8");
-const manifest = JSON.parse(read("packages/sdk/package.json"));
-const files = globSync([
-    "*.md",
-    "docs/**/*.md",
-    "examples/*.md",
-    "packages/sdk/*.md",
-    ".github/**/*.md",
-]);
+const manifest = JSON.parse(read("sdk/package.json"));
+const files = globSync(["*.md", ".docs/**/*.md", "examples/*.md", "sdk/*.md", ".github/**/*.md"]);
 const errors = [];
 let links = 0;
 let snippets = 0;
@@ -32,6 +26,11 @@ function anchors(file) {
 
 for (const file of files) {
     const markdown = read(file);
+    for (const [, image] of markdown.matchAll(/<img [^>]*src="([^"]+)"/g)) {
+        if (!image.startsWith("https://") && !existsSync(path.join(path.dirname(file), image))) {
+            errors.push(file + " has a missing image " + image);
+        }
+    }
     for (const [, destination] of markdown.matchAll(/\]\(([^)\n]+)\)/g)) {
         if (/^(https?:|mailto:)/.test(destination)) continue;
         const [ref, fragment] = destination.split("#");
@@ -66,15 +65,15 @@ for (const file of files) {
         }
     }
 }
-for (const file of ["README.md", "packages/sdk/README.md"]) {
-    if (!read(file).includes(read("examples/minimal.ts").trim()))
+for (const file of ["README.md", "sdk/README.md"]) {
+    if (!read(file).includes(read("examples/basics/minimal.ts").trim()))
         errors.push(file + " has a stale first example");
 }
-for (const file of readdirSync("examples").filter((name) => name.endsWith(".ts"))) {
+for (const file of globSync("*/*.ts", { cwd: "examples" })) {
     if (!read("examples/README.md").includes("](" + file + ")"))
         errors.push("Missing example guide for " + file);
 }
-for (const file of ["packages/sdk/README.md", "docs/getting-started.md"]) {
+for (const file of ["sdk/README.md", ".docs/getting-started.md"]) {
     if (!read(file).includes("agentkit-sdk-" + manifest.version + ".tgz"))
         errors.push(file + " has a stale package name");
 }

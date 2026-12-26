@@ -44,11 +44,7 @@ const SOURCE_ONLY = [
 
 // The files the test overrides cover, repeated here so relaxing a rule for more files takes a
 // change to this list as well as to eslint.config.js.
-const TEST_FILES = [
-    "**/*.test.{ts,tsx}",
-    "tests/**/*.{ts,tsx}",
-    "packages/*/src/**/test-support.ts",
-];
+const TEST_FILES = ["**/*.test.{ts,tsx}", "tests/**/*.{ts,tsx}", "sdk/src/**/test-support.ts"];
 
 describe("the lint policy", () => {
     it("lints every TypeScript file with every rule, relaxing only the listed ones in tests", async () => {
@@ -70,14 +66,12 @@ describe("the lint policy", () => {
     }, 60_000);
 
     it("checks React hooks in the components", async () => {
-        const rules = await rulesFor("packages/sdk/src/react/Chat.tsx");
+        const rules = await rulesFor("sdk/src/react/Chat.tsx");
         expect(rules["react-hooks/rules-of-hooks"]).toBe("error");
     });
 
     it("ignores inline disable comments and reports unused ones", async () => {
-        const config = await eslint.calculateConfigForFile(
-            path.join(ROOT, "packages/sdk/src/runtime.ts"),
-        );
+        const config = await eslint.calculateConfigForFile(path.join(ROOT, "sdk/src/runtime.ts"));
         expect(config?.linterOptions).toMatchObject({
             noInlineConfig: true,
             reportUnusedDisableDirectives: 2,

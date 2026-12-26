@@ -262,7 +262,7 @@ for (const [problem, reason] of [
 for (const name of ["openai", "xai", "google", "ollama", "openrouter"] as const) {
     const fixture = (file: string) =>
         readFileSync(
-            new URL("../../packages/sdk/src/fixtures/" + name + "/" + file, import.meta.url),
+            new URL("../../sdk/src/providers/fixtures/" + name + "/" + file, import.meta.url),
             "utf8",
         );
     for (const [file, status, code] of [

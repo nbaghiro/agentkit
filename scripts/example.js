@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { globSync } from "node:fs";
+import { basename } from "node:path";
 
-const name = process.argv[2] ?? "minimal";
-const files = readdirSync("examples").filter((file) => file.endsWith(".ts"));
-if (!files.includes(name + ".ts")) {
-    throw new Error("Choose an example from " + files.map((file) => file.slice(0, -3)).join(", "));
+const examples = new Map(globSync("examples/*/*.ts").map((file) => [basename(file, ".ts"), file]));
+const file = examples.get(process.argv[2] ?? "minimal");
+if (!file) {
+    throw new Error("Choose an example from " + [...examples.keys()].sort().join(", "));
 }
 execFileSync("pnpm", ["--filter", "@agentkit/sdk", "build"], { stdio: "inherit" });
-execFileSync(process.execPath, ["examples/" + name + ".ts"], { stdio: "inherit" });
+execFileSync(process.execPath, [file], { stdio: "inherit" });

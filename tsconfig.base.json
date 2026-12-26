@@ -20,6 +20,9 @@
         "resolveJsonModule": true,
         "isolatedModules": true,
         "verbatimModuleSyntax": true,
-        "noEmit": true
+        "composite": true,
+        "declaration": true,
+        "emitDeclarationOnly": true,
+        "types": ["node"]
     }
 }

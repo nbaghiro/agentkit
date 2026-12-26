@@ -190,7 +190,10 @@ it("dispatches through Temporal, expires a wait, and fires a scoped schedule", a
                 await Worker.runReplayHistory(
                     {
                         workflowsPath: fileURLToPath(
-                            new URL("../../packages/sdk/src/temporal-workflow.ts", import.meta.url),
+                            new URL(
+                                "../../sdk/src/workflows/temporal-workflow.ts",
+                                import.meta.url,
+                            ),
                         ),
                     },
                     history,

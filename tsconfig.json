@@ -5,13 +5,10 @@
             "path": "./tests"
         },
         {
-            "path": "./tsconfig.tools.json"
+            "path": "./sdk"
         },
         {
-            "path": "./packages/sdk"
-        },
-        {
-            "path": "./packages/sdk/src/react"
+            "path": "./sdk/src/react"
         },
         {
             "path": "./examples"

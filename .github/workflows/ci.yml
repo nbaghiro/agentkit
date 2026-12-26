@@ -28,11 +28,11 @@ jobs:
               run: |
                   git config user.email ci@example.invalid
                   git config user.name CI
-                  echo "// unstaged" >> packages/sdk/src/runtime.ts
+                  echo "// unstaged" >> sdk/src/runtime.ts
                   if sh .githooks/pre-commit 2> hook.err; then exit 1; fi
                   grep -q "not staged" hook.err
                   rm hook.err
-                  git checkout -- packages/sdk/src/runtime.ts
+                  git checkout -- sdk/src/runtime.ts
 
     # The packed SDK, installed with no workspace links, on the workspace's Node and on the oldest
     # Node the package declares.

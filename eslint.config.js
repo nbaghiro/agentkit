@@ -3,7 +3,7 @@ import reactHooks from "eslint-plugin-react-hooks";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
-const TESTS = ["**/*.test.{ts,tsx}", "tests/**/*.{ts,tsx}", "packages/*/src/**/test-support.ts"];
+const TESTS = ["**/*.test.{ts,tsx}", "tests/**/*.{ts,tsx}", "sdk/src/**/test-support.ts"];
 
 // `x as unknown as T` turns off the type checker for a value.
 const DOUBLE_ASSERTION = {
@@ -94,7 +94,7 @@ export default tseslint.config(
     {
         // The SDK is stricter: a `default` doesn't stand in for listing every member of a
         // union, and every error it throws carries a code.
-        files: ["packages/sdk/src/**/*.{ts,tsx}"],
+        files: ["sdk/src/**/*.{ts,tsx}"],
         ignores: TESTS,
         rules: {
             "@typescript-eslint/switch-exhaustiveness-check": [
@@ -105,7 +105,7 @@ export default tseslint.config(
         },
     },
     {
-        files: ["packages/sdk/src/react/**/*.{ts,tsx}"],
+        files: ["sdk/src/react/**/*.{ts,tsx}"],
         languageOptions: { globals: { ...globals.browser } },
         plugins: { "react-hooks": reactHooks },
         rules: reactHooks.configs.recommended.rules,

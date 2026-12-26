@@ -7,7 +7,18 @@
     "engines": {
         "node": ">=26"
     },
-    "prettier": "./prettier.config.json",
+    "prettier": {
+        "printWidth": 100,
+        "tabWidth": 4,
+        "semi": true,
+        "singleQuote": false,
+        "trailingComma": "all",
+        "useTabs": false,
+        "jsxSingleQuote": false,
+        "plugins": [
+            "./scripts/quotes.js"
+        ]
+    },
     "scripts": {
         "format": "prettier --write .",
         "format:check": "prettier --check .",
@@ -22,10 +33,10 @@
         "hooks:install": "git config core.hooksPath .githooks",
         "test:unit": "vitest run --project unit",
         "test:e2e": "vitest run --project e2e",
-        "pack:sdk": "SDK_PACK_DIR=\"$PWD/packages/sdk/dist/release\" sh scripts/check-sdk.sh",
-        "playground": "node packages/sdk/src/playground-cli.ts",
-        "catalog:check": "node packages/sdk/src/catalog-check-cli.ts",
-        "models:live": "AGENTKIT_LIVE=1 pnpm test:unit packages/sdk/src/live.test.ts",
+        "pack:sdk": "SDK_PACK_DIR=\"$PWD/sdk/dist/release\" sh scripts/check-sdk.sh",
+        "playground": "node sdk/src/playground-cli.ts",
+        "catalog:check": "node sdk/src/models/catalog-check-cli.ts",
+        "models:live": "AGENTKIT_LIVE=1 pnpm test:unit sdk/src/models/live.test.ts",
         "test:sdk": "vitest run --project unit --project e2e --coverage",
         "example": "node scripts/example.js",
         "test:examples": "pnpm test:e2e tests/e2e/examples.e2e.test.ts",

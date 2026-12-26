@@ -49,7 +49,7 @@ describe("the TypeScript projects", () => {
         const configs = (await repositoryFiles("*tsconfig*.json")).filter(
             (config) => !["tsconfig.json", "tsconfig.base.json"].includes(config),
         );
-        expect(configs).toContain("packages/sdk/tsconfig.build.json");
+        expect(configs).toContain("sdk/tsconfig.build.json");
         for (const config of configs) {
             const options = parse(config).options;
             for (const [flag, value] of Object.entries(REQUIRED)) {

@@ -1,0 +1,157 @@
+{
+    "name": "@agentkit/sdk",
+    "version": "0.1.0-rc.1",
+    "private": true,
+    "license": "MIT",
+    "description": "A TypeScript SDK for scoped AI assistants, reviewed tool calls and durable workflows.",
+    "homepage": "https://github.com/nbaghiro/agentkit",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/nbaghiro/agentkit.git",
+        "directory": "sdk"
+    },
+    "bugs": {
+        "url": "https://github.com/nbaghiro/agentkit/issues"
+    },
+    "keywords": [
+        "agents",
+        "typescript",
+        "llm",
+        "workflows",
+        "agent-runtime",
+        "temporal"
+    ],
+    "type": "module",
+    "sideEffects": false,
+    "exports": {
+        ".": {
+            "agentkit-source": "./src/runtime.ts",
+            "types": "./dist/esm/runtime.d.ts",
+            "default": "./dist/esm/runtime.js"
+        },
+        "./anthropic": {
+            "agentkit-source": "./src/providers/anthropic.ts",
+            "types": "./dist/esm/providers/anthropic.d.ts",
+            "default": "./dist/esm/providers/anthropic.js"
+        },
+        "./openai": {
+            "agentkit-source": "./src/providers/openai.ts",
+            "types": "./dist/esm/providers/openai.d.ts",
+            "default": "./dist/esm/providers/openai.js"
+        },
+        "./google": {
+            "agentkit-source": "./src/providers/google.ts",
+            "types": "./dist/esm/providers/google.d.ts",
+            "default": "./dist/esm/providers/google.js"
+        },
+        "./xai": {
+            "agentkit-source": "./src/providers/xai.ts",
+            "types": "./dist/esm/providers/xai.d.ts",
+            "default": "./dist/esm/providers/xai.js"
+        },
+        "./openrouter": {
+            "agentkit-source": "./src/providers/openrouter.ts",
+            "types": "./dist/esm/providers/openrouter.d.ts",
+            "default": "./dist/esm/providers/openrouter.js"
+        },
+        "./ollama": {
+            "agentkit-source": "./src/providers/ollama.ts",
+            "types": "./dist/esm/providers/ollama.d.ts",
+            "default": "./dist/esm/providers/ollama.js"
+        },
+        "./compatible": {
+            "agentkit-source": "./src/providers/compatible.ts",
+            "types": "./dist/esm/providers/compatible.d.ts",
+            "default": "./dist/esm/providers/compatible.js"
+        },
+        "./postgres": {
+            "agentkit-source": "./src/storage/postgres.ts",
+            "types": "./dist/esm/storage/postgres.d.ts",
+            "default": "./dist/esm/storage/postgres.js"
+        },
+        "./testing": {
+            "agentkit-source": "./src/testing.ts",
+            "types": "./dist/esm/testing.d.ts",
+            "default": "./dist/esm/testing.js"
+        },
+        "./temporal": {
+            "agentkit-source": "./src/workflows/temporal.ts",
+            "types": "./dist/esm/workflows/temporal.d.ts",
+            "default": "./dist/esm/workflows/temporal.js"
+        },
+        "./channels": {
+            "agentkit-source": "./src/channels/channels.ts",
+            "types": "./dist/esm/channels/channels.d.ts",
+            "default": "./dist/esm/channels/channels.js"
+        },
+        "./playground": {
+            "agentkit-source": "./src/playground.ts",
+            "types": "./dist/esm/playground.d.ts",
+            "default": "./dist/esm/playground.js"
+        },
+        "./react": {
+            "agentkit-source": "./src/react/index.ts",
+            "types": "./dist/esm/react/index.d.ts",
+            "default": "./dist/esm/react/index.js"
+        },
+        "./package.json": "./package.json"
+    },
+    "peerDependencies": {
+        "@anthropic-ai/sdk": "^1.18.0",
+        "pg": "^8.23.1",
+        "@temporalio/activity": "^1.27.0",
+        "@temporalio/client": "^1.27.0",
+        "@temporalio/worker": "^1.27.0",
+        "@temporalio/workflow": "^1.27.0",
+        "react": ">=18"
+    },
+    "peerDependenciesMeta": {
+        "@anthropic-ai/sdk": {
+            "optional": true
+        },
+        "pg": {
+            "optional": true
+        },
+        "@temporalio/activity": {
+            "optional": true
+        },
+        "@temporalio/client": {
+            "optional": true
+        },
+        "@temporalio/worker": {
+            "optional": true
+        },
+        "@temporalio/workflow": {
+            "optional": true
+        },
+        "react": {
+            "optional": true
+        }
+    },
+    "devDependencies": {
+        "@anthropic-ai/sdk": "^1.18.0",
+        "@types/pg": "^8.23.1",
+        "pg": "^8.23.1",
+        "zod": "^4.6.7",
+        "@temporalio/activity": "^1.27.0",
+        "@temporalio/client": "^1.27.0",
+        "@temporalio/worker": "^1.27.0",
+        "@temporalio/workflow": "^1.27.0",
+        "@types/react": "^19.3.3",
+        "@types/react-dom": "^19.3.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1"
+    },
+    "files": [
+        "dist/esm",
+        "README.md",
+        "LICENSE"
+    ],
+    "scripts": {
+        "build": "node -e \"require('node:fs').rmSync('dist/esm', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+        "prepack": "pnpm run build"
+    },
+    "engines": {
+        "node": ">=24"
+    }
+}

@@ -1,18 +1,18 @@
-<img src="docs/brand/favicon.svg" width="46" height="46" alt="Agentkit">
+<img src=".docs/brand/favicon.svg" width="46" height="46" alt="Agentkit">
 
 # Agentkit
 
-[![Preview](https://img.shields.io/badge/preview-0.1.0--rc.1-efb543)](CHANGELOG.md)
-[![Node](https://img.shields.io/badge/Node-24%2B-287658)](packages/sdk/package.json)
+[![Preview](https://img.shields.io/badge/preview-0.1.0--rc.1-efb543)](.docs/project/changelog.md)
+[![Node](https://img.shields.io/badge/Node-24%2B-287658)](sdk/package.json)
 [![MIT](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
 
 Build AI assistants in TypeScript that can **ask before acting, remember a conversation and resume work after a restart**. Use the same agent definitions in a Node process or on a Temporal worker.
 
-[Get started](docs/getting-started.md) · [Examples](examples/README.md) · [SDK guide](packages/sdk/README.md) · [Architecture](docs/architecture.md) · [Release status](docs/status.md)
+[Documentation](.docs/README.md) · [Get started](.docs/getting-started.md) · [Examples](examples/README.md) · [SDK guide](sdk/README.md) · [Architecture](.docs/guides/architecture.md) · [Release status](.docs/project/status.md)
 
 ## Run your first agent
 
-From a checkout with Node 26 and pnpm 10.33.2, run the [hotel concierge](examples/minimal.ts). It needs no accounts, keys or Docker.
+From a checkout with Node 26 and pnpm 10.33.2, run the [hotel concierge](examples/basics/minimal.ts). It needs no accounts, keys or Docker.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -37,7 +37,7 @@ if (result.status !== "done") throw new Error(result.status);
 process.stdout.write(result.text + "\n");
 ```
 
-You should see **Checkout is at noon.** The scripted provider makes this example repeatable. For an existing application, [install the preview tarball](docs/getting-started.md#use-it-in-another-project) and [choose a provider](docs/models.md). This preview has no npm release.
+You should see **Checkout is at noon.** The scripted provider makes this example repeatable. For an existing application, [install the preview tarball](.docs/getting-started.md#use-it-in-another-project) and [choose a provider](.docs/models.md). This preview has no npm release.
 
 ## Ask before sending
 
@@ -49,7 +49,7 @@ const paused = await run.result;
 const [review] = paused.waits;
 ```
 
-A real application displays the saved draft to an authorized reviewer. When the reviewer confirms, the server calls `await reviewer.approve(review.id)` with the reviewer's scoped client. See the [full example](examples/approvals.ts) and [finance review with two people](examples/finance.ts).
+A real application displays the saved draft to an authorized reviewer. When the reviewer confirms, the server calls `await reviewer.approve(review.id)` with the reviewer's scoped client. See the [full example](examples/assistants/approvals.ts) and [finance review with two people](examples/assistants/finance.ts).
 
 ## How it fits together
 
@@ -64,13 +64,13 @@ flowchart LR
     G -->|approve or decline| B
 ```
 
-| Start with                                | Add when needed                                                                               |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------- |
-| An agent with instructions and a provider | [Tools, policies and approval rules](docs/tools.md) for external actions                      |
-| A client bound to one workspace and user  | [Shared threads](docs/threads.md), [memory](docs/memory.md) and [handoffs](docs/subagents.md) |
-| In-memory state for one process           | [PostgreSQL](docs/storage.md) for persistence in your database                                |
-| In-process execution                      | [Temporal](docs/durable.md) for durable workflows, recovery and schedules                     |
-| A function call                           | [React web chat](docs/react.md), [Slack and Linq](docs/channels.md)                           |
+| Start with                                | Add when needed                                                                                                                           |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| An agent with instructions and a provider | [Tools, policies and approval rules](.docs/tools.md) for external actions                                                                 |
+| A client bound to one workspace and user  | [Shared threads](.docs/memory.md#threads-and-messages), [memory](.docs/memory.md) and [handoffs](.docs/agents.md#delegation-and-handoffs) |
+| In-memory state for one process           | [PostgreSQL](.docs/operations/storage.md) for persistence in your database                                                                |
+| In-process execution                      | [Temporal](.docs/operations/durable.md) for durable workflows, recovery and schedules                                                     |
+| A function call                           | [React web chat](.docs/guides/channels.md#react-chat), [Slack and Linq](.docs/guides/channels.md)                                         |
 
 Use Anthropic, OpenAI, Google Gemini, xAI, OpenRouter, Ollama or an OpenAI-compatible Chat Completions endpoint. Import adapters by subpath. Your host application owns authentication, authorization, credentials and deployment.
 
@@ -80,7 +80,7 @@ Run `pnpm playground` and open [the local playground](http://127.0.0.1:9413). Tr
 
 ## Before deployment
 
-Read the [deployment checklist](docs/deployment.md), [security guide](docs/security.md) and [known limits](docs/status.md#known-limits). External writes need idempotency. A crash can leave a result unknown. The SDK is a developer preview and its APIs may change.
+Read the [deployment checklist](.docs/operations/deployment.md), [security guide](.docs/operations/security.md) and [known limits](.docs/project/status.md#known-limits). External writes need idempotency. A crash can leave a result unknown. The SDK is a developer preview and its APIs may change.
 
 ## Development
 
@@ -92,4 +92,4 @@ pnpm verify
 pnpm stack:down
 ```
 
-[Contributing](CONTRIBUTING.md) · [Testing](docs/testing.md) · [Security reports](SECURITY.md) · [Roadmap](ROADMAP.md) · [MIT license](LICENSE)
+[Contributing](.github/CONTRIBUTING.md) · [Testing](.docs/project/testing.md) · [Security reports](.github/SECURITY.md) · [Roadmap](.docs/project/roadmap.md) · [MIT license](LICENSE)

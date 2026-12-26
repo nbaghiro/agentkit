@@ -45,7 +45,7 @@ importers:
     dependencies:
       '@agentkit/sdk':
         specifier: workspace:*
-        version: link:../packages/sdk
+        version: link:../sdk
       '@temporalio/client':
         specifier: ^1.27.0
         version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
@@ -69,7 +69,7 @@ importers:
         specifier: ^19.3.3
         version: 19.3.3
 
-  packages/sdk:
+  sdk:
     devDependencies:
       '@anthropic-ai/sdk':
         specifier: ^1.18.0
@@ -112,7 +112,7 @@ importers:
     dependencies:
       '@agentkit/sdk':
         specifier: workspace:*
-        version: link:../packages/sdk
+        version: link:../sdk
       '@temporalio/client':
         specifier: ^1.27.0
         version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)

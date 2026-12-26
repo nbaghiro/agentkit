@@ -54,7 +54,7 @@ const eslint = new ESLint({
 
 it("parses and lints the playground’s embedded JavaScript", async () => {
     const scripts = [
-        ...pageText("packages/sdk/src/playground.ts", "page").matchAll(
+        ...pageText("sdk/src/playground.ts", "page").matchAll(
             /<script\b[^>]*>([\s\S]*?)<\/script>/g,
         ),
     ].map((match) => match[1] ?? "");

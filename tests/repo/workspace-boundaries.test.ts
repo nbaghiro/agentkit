@@ -25,12 +25,10 @@ function manifest(dir: string): Manifest {
     return JSON.parse(readFileSync(path.join(ROOT, dir, "package.json"), "utf8")) as Manifest;
 }
 
+const projects = ["sdk", "tests", "examples"];
+
 function ownerOf(file: string): string {
-    const [top, name] = file.split("/");
-    if (top === "packages" && name) {
-        return `packages/${name}`;
-    }
-    return top === "tests" || top === "examples" ? top : ".";
+    return projects.find((dir) => file.startsWith(dir + "/")) ?? ".";
 }
 
 function isTest(file: string): boolean {
@@ -48,8 +46,7 @@ const workspace = new Map<string, string>();
 
 beforeAll(async () => {
     files = await repositoryFiles("*.ts", "*.tsx");
-    for (const file of await repositoryFiles("packages/*/package.json")) {
-        const dir = path.dirname(file);
+    for (const dir of projects) {
         workspace.set(manifest(dir).name, dir);
     }
 });
@@ -115,7 +112,7 @@ describe("imports across the workspace", () => {
     });
 
     it("keep the SDK independent of other workspace packages", () => {
-        const sdk = files.filter((file) => file.startsWith("packages/sdk/src/") && !isTest(file));
+        const sdk = files.filter((file) => file.startsWith("sdk/src/") && !isTest(file));
         expect(sdk.length).toBeGreaterThan(5);
         const leaks = sdk.flatMap((file) =>
             importsOf(file)
@@ -141,7 +138,7 @@ describe("imports across the workspace", () => {
 
     it("export only files that exist", () => {
         const missing: string[] = [];
-        for (const dir of [...workspace.values(), "tests"]) {
+        for (const dir of projects) {
             for (const target of targets(manifest(dir).exports)) {
                 // The SDK's `types` and `default` targets are its build output.
                 if (target.startsWith("./dist/")) {
