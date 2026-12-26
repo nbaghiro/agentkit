@@ -1,7 +1,14 @@
 import { expect, it } from "vitest";
 import { z } from "zod";
-import { agent, createRuntime, memoryStore, person, tool, workflow } from "../runtime.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
+import {
+    agent,
+    createRuntime,
+    memoryStore,
+    person,
+    tool,
+    workflow,
+} from "../../../sdk/src/runtime.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 
 const scope = { workspace: "alpha", user: "maya" };
 const other = { ...scope, user: "lee" };

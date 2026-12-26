@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { agent, catalog, createRuntime, ModelError, tool } from "../runtime.ts";
-import { scriptedModel } from "../testing.ts";
-import { retirement } from "./catalog.ts";
+import { agent, catalog, createRuntime, ModelError, tool } from "../../../sdk/src/runtime.ts";
+import { scriptedModel } from "../../../sdk/src/testing.ts";
+import { retirement } from "../../../sdk/src/models/catalog.ts";
 import { fixtures } from "../providers/test-support.ts";
 
 const scope = { workspace: "w", user: "maya" };

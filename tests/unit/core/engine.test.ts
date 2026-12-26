@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { decide, step, type State, type EngineInput, type Block, type Stop } from "./engine.ts";
+import {
+    decide,
+    step,
+    type State,
+    type EngineInput,
+    type Block,
+    type Stop,
+} from "../../../sdk/src/core/engine.ts";
 
 const initial: State = {
     messages: [],

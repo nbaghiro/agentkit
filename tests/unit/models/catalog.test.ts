@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { catalog, costOf, ratesAt, retirement } from "./catalog.ts";
-import { EFFORTS } from "../core/engine.ts";
+import { catalog, costOf, ratesAt, retirement } from "../../../sdk/src/models/catalog.ts";
+import { EFFORTS } from "../../../sdk/src/core/engine.ts";
 
 const DAY = 86_400_000;
 

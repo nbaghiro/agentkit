@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { agent, catalog, createRuntime, tool } from "../runtime.ts";
+import { agent, catalog, createRuntime, tool } from "../../../sdk/src/runtime.ts";
 
 // Real calls, one short run per provider on its cheapest current model. They cost money, so they
 // run only with AGENTKIT_LIVE=1 and the provider's key set: `pnpm models:live`.

@@ -1,12 +1,12 @@
 import { describe, it } from "vitest";
-import { ModelError } from "./core/errors.ts";
+import { ModelError } from "../../sdk/src/core/errors.ts";
 import {
     providerContract,
     scriptedModel,
     toolCall,
     type Scenario,
     type Script,
-} from "./testing.ts";
+} from "../../sdk/src/testing.ts";
 
 const SCRIPTS: Record<Scenario, Script[]> = {
     text: ["Order 42 shipped."],

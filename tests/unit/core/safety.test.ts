@@ -14,9 +14,9 @@ import {
     tool,
     type Durable,
     type RunEvent,
-} from "../runtime.ts";
-import { newRunId } from "../storage/store.ts";
-import { scriptedModel, toolCall } from "../testing.ts";
+} from "../../../sdk/src/runtime.ts";
+import { newRunId } from "../../../sdk/src/storage/store.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 
 const scope = { workspace: "w", user: "maya" };
 const lee = { workspace: "w", user: "lee" };

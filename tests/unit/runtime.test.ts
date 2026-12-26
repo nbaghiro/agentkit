@@ -19,8 +19,8 @@ import {
     type ModelRequest,
     type Policy,
     type RunEvent,
-} from "./runtime.ts";
-import { scriptedModel, toolCall } from "./testing.ts";
+} from "../../sdk/src/runtime.ts";
+import { scriptedModel, toolCall } from "../../sdk/src/testing.ts";
 
 const scope = { workspace: "w", user: "maya" };
 const other = { workspace: "w", user: "lee" };

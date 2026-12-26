@@ -2,12 +2,17 @@
     "extends": "../tsconfig.base.json",
     "compilerOptions": {
         "rootDir": "..",
-        "outDir": "../node_modules/.cache/tsbuild/tests"
+        "lib": ["ES2024"],
+        "outDir": "../node_modules/.cache/tsbuild/tests",
+        "jsx": "react-jsx"
     },
-    "include": ["**/*.ts", "../vitest.config.ts"],
+    "include": ["**/*.ts", "**/*.tsx", "../vitest.config.ts"],
     "references": [
         {
             "path": "../sdk"
+        },
+        {
+            "path": "../sdk/src/react"
         }
     ]
 }

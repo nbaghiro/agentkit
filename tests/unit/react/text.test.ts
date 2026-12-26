@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseInline, parseRichText } from "./text.ts";
+import { parseInline, parseRichText } from "../../../sdk/src/react/text.ts";
 
 describe("rich text", () => {
     it("keeps links to http and https only, and leaves trailing punctuation out", () => {

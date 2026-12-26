@@ -1,15 +1,43 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { channel, ChannelError, keyword, yesNo, type Channel, type Outbound } from "./channel.ts";
-import { bubbles, escapeSlack, fromSlack, splitText, toMrkdwn, toPlain } from "./format.ts";
-import { linq } from "./linq.ts";
-import { live, post, render, settledWidget, waitWidget } from "./outbound.ts";
-import { slack } from "./slack.ts";
-import { channelContract } from "../testing.ts";
-import { checkLinks, readLink, signLink, web } from "./web.ts";
-import { allowed, card, fill, fillLayout, widget, within, BUILT_INS } from "./widgets.ts";
-import type { Wait } from "../storage/store.ts";
-import type { RunEvent } from "../runtime.ts";
+import {
+    channel,
+    ChannelError,
+    keyword,
+    yesNo,
+    type Channel,
+    type Outbound,
+} from "../../../sdk/src/channels/channel.ts";
+import {
+    bubbles,
+    escapeSlack,
+    fromSlack,
+    splitText,
+    toMrkdwn,
+    toPlain,
+} from "../../../sdk/src/channels/format.ts";
+import { linq } from "../../../sdk/src/channels/linq.ts";
+import {
+    live,
+    post,
+    render,
+    settledWidget,
+    waitWidget,
+} from "../../../sdk/src/channels/outbound.ts";
+import { slack } from "../../../sdk/src/channels/slack.ts";
+import { channelContract } from "../../../sdk/src/testing.ts";
+import { checkLinks, readLink, signLink, web } from "../../../sdk/src/channels/web.ts";
+import {
+    allowed,
+    card,
+    fill,
+    fillLayout,
+    widget,
+    within,
+    BUILT_INS,
+} from "../../../sdk/src/channels/widgets.ts";
+import type { Wait } from "../../../sdk/src/storage/store.ts";
+import type { RunEvent } from "../../../sdk/src/runtime.ts";
 
 const secret = Buffer.from("test signing secret").toString("base64");
 // A value of the wrong shape, as a caller without types might pass.

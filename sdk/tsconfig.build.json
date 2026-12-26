@@ -12,10 +12,6 @@
     },
     "include": ["src"],
     "exclude": [
-        "src/**/*.test.ts",
-        "src/**/*.test.tsx",
-        "src/providers/test-support.ts",
-        "src/providers/fixtures",
         "src/playground-cli.ts",
         "src/models/catalog-check.ts",
         "src/models/catalog-check-cli.ts"
