@@ -1278,6 +1278,7 @@ async function recoverLocal(shared: Shared) {
     if (shared.closed) return;
     // A peer can start between reads. Check liveness after discovering candidate runs.
     const candidates = await shared.store.unfinished();
+    if (shared.closed) return;
     const alive = new Set(await shared.store.alive(Date.now() - STALE));
     // An owner with this runtime's instance name and another id is this process before a restart.
     const name = shared.config.instance;
@@ -1288,13 +1289,16 @@ async function recoverLocal(shared: Shared) {
         if (!u.owner || u.owner === shared.instance || (alive.has(u.owner) && !earlier(u.owner)))
             continue;
         if (!(await responsible(shared, u))) continue;
+        if (shared.closed) return;
         const r = await shared.store.get(u.scope, u.id);
+        if (shared.closed) return;
         if (!r || r.owner !== u.owner) continue;
         const [wait] = r.waits.filter((w) => w.status === "open");
         if (r.result?.status === "waiting" && wait) {
             await heartbeat(shared);
+            if (shared.closed) return;
             r.owner = shared.instance;
-            if (await shared.store.save(r)) {
+            if ((await shared.store.save(r)) && !shared.closed) {
                 r.version++;
                 expireLater(shared, r.scope, wait);
             }

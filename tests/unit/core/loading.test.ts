@@ -282,6 +282,46 @@ describe("ownership", () => {
         }
     });
 
+    it("cannot reclaim an approval after closing during agent loading", async () => {
+        const store = memoryStore();
+        const mail = agent({
+            name: "mail",
+            instructions: "Send mail",
+            model: sender,
+            tools: [send()],
+        });
+        const first = createRuntime({ store, agents: [mail], scope: maya });
+        const run = first.run(mail, "Send a");
+        const [review] = (await run.result).waits;
+        await first.close();
+        const owner = (await store.get(maya, run.id))?.owner;
+        const loading = Promise.withResolvers<void>();
+        const loaded = Promise.withResolvers<Agent>();
+        const closing = createRuntime({
+            store,
+            async loadAgent() {
+                loading.resolve();
+                return loaded.promise;
+            },
+        });
+        await loading.promise;
+        await closing.close();
+        loaded.resolve(mail);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(await store.alive(0)).toEqual([]);
+        expect((await store.get(maya, run.id))?.owner).toBe(owner);
+
+        const next = createRuntime({ store, agents: [mail], scope: maya, instance: "replacement" });
+        try {
+            await expect
+                .poll(async () => (await store.get(maya, run.id))?.owner)
+                .toMatch(/^replacement#/);
+            expect((await next.approve(review!.id)).result?.status).toBe("done");
+        } finally {
+            await next.close();
+        }
+    });
+
     it("adopts waiting runs of a stopped runtime only when it can run their agent", async () => {
         const store = memoryStore();
         const model = scriptedModel([[toolCall("ask_user", { question: "Which?" }, "q")]]);
