@@ -8,7 +8,12 @@ import {
     ScheduleNotFoundError,
     WorkflowExecutionAlreadyStartedError,
 } from "@temporalio/client";
-import { NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
+import {
+    NativeConnection,
+    Runtime as TemporalRuntime,
+    Worker,
+    type WorkerOptions,
+} from "@temporalio/worker";
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import type { Dispatch, Durable, Job } from "./schedules.ts";
 import type { Runtime, UserClient } from "../runtime.ts";
@@ -124,9 +129,18 @@ export function temporal(settings: TemporalSettings = {}): Durable & { close(): 
         }
         // Submits jobs that were saved but never reached Temporal, such as after a crash between
         // the two writes. A job that already ran or is running is left alone.
-        let sweeping = Promise.resolve();
+        let sweeping: Promise<void> | undefined;
         const sweep = () => {
-            sweeping = sweeping.then(() => dispatch.recover(resume));
+            sweeping ??= dispatch
+                .recover(resume)
+                .catch(() => {
+                    TemporalRuntime.instance().logger.warn("Agentkit recovery failed", {
+                        taskQueue,
+                    });
+                })
+                .finally(() => {
+                    sweeping = undefined;
+                });
         };
         try {
             const worker = await Worker.create({
@@ -158,8 +172,11 @@ export function temporal(settings: TemporalSettings = {}): Durable & { close(): 
                 worker,
                 async close() {
                     clearInterval(timer);
-                    await sweeping;
-                    if (owned) await native.close();
+                    try {
+                        await sweeping;
+                    } finally {
+                        if (owned) await native.close();
+                    }
                 },
             };
         } catch (error) {

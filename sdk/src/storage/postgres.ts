@@ -171,6 +171,46 @@ const LISTEN_RETRY = 1_000;
 // Waiting for a lock re-checks this often even with no notice, in case one was missed.
 const LOCK_POLL = 1_000;
 
+// A blocked pool or SQL query may outlive the caller. Never admit late work.
+async function withLockDeadline<T>(
+    key: string,
+    timeout: number,
+    signal: AbortSignal | undefined,
+    work: (waiting: AbortSignal, check: () => void, acquired: () => void) => Promise<T>,
+) {
+    const deadline = performance.now() + timeout;
+    const controller = new AbortController();
+    const waiting = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    const expire = () =>
+        controller.abort(
+            new AgentkitError("unavailable", `Timed out waiting for "${key}" after ${timeout} ms`),
+        );
+    const check = () => {
+        if (performance.now() >= deadline) expire();
+        waiting.throwIfAborted();
+    };
+    const stopped = Promise.withResolvers<never>();
+    const reject = () => stopped.reject(waiting.reason);
+    let timer: ReturnType<typeof setTimeout>;
+    const arm = () => {
+        const left = deadline - performance.now();
+        if (left <= 0) return expire();
+        timer = setTimeout(arm, Math.min(Math.ceil(left), 2147483647)).unref();
+    };
+    const acquired = () => {
+        clearTimeout(timer);
+        waiting.removeEventListener("abort", reject);
+    };
+    check();
+    waiting.addEventListener("abort", reject, { once: true });
+    arm();
+    try {
+        return await Promise.race([work(waiting, check, acquired), stopped.promise]);
+    } finally {
+        acquired();
+    }
+}
+
 type RunColumns = {
     id: RunId;
     workspace: string;
@@ -664,16 +704,27 @@ export function postgres({
             const { id, status = "open" } = filter;
             if (id !== undefined && !isUuid(id)) return [];
             const values: unknown[] = [workspace, status, filter.app ?? null];
-            if (id !== undefined) values.push(id);
+            let where = "";
+            if (id !== undefined) where += ` AND w.id=$${values.push(id)}`;
+            if (status !== "open" && filter.thread !== undefined)
+                where += ` AND r.thread=$${values.push(filter.thread)}`;
+            if (status !== "open" && filter.kind !== undefined)
+                where += ` AND w.data->>'kind'=$${values.push(filter.kind)}`;
+            if (status !== "open" && filter.actor !== undefined)
+                where += ` AND (r.actor=$${values.push(filter.actor)} OR w.data->>'approvers' IS NOT NULL)`;
+            if (status !== "open" && filter.before) {
+                const { created, run, id } = filter.before;
+                where += ` AND (r.created,r.id,w.id) < ($${values.push(created)},$${values.push(run)},$${values.push(id)})`;
+            }
+            const tie = status === "open" ? "w.pos" : "w.id";
             const { rows } = await query<WaitColumns>(
-                `SELECT * FROM (SELECT w.data, r.meta->>'app' AS app, r.actor, r.thread, r.created, r.id AS run, w.pos
+                `SELECT * FROM (SELECT w.data, r.meta->>'app' AS app, r.actor, r.thread, r.created, r.id AS run, ${tie} AS tie
                     FROM ${t.waits} w JOIN ${t.runs} r ON r.id=w.run
                     WHERE w.workspace=$1 AND w.data->>'status'=$2
-                        AND ($3::text IS NULL OR coalesce(r.meta->>'app','')=$3)
-                        ${id === undefined ? "" : "AND w.id=$4"}
-                    ORDER BY r.created DESC, r.id DESC, w.pos DESC
+                        AND ($3::text IS NULL OR coalesce(r.meta->>'app','')=$3)${where}
+                    ORDER BY r.created DESC, r.id DESC, tie DESC
                     ${status === "open" ? "" : `LIMIT ${SETTLED_PAGE}`}) x
-                ORDER BY created, run, pos`,
+                ORDER BY created, run, tie`,
                 values,
             );
             return rows.map((row) => waitRow(workspace, row));
@@ -907,7 +958,7 @@ export function postgres({
                 return threadOf(row);
             });
         },
-        async append(scope, id, audience, message, handoff) {
+        async append(scope, id, audience, message, handoff, previousId) {
             const entry = toJson(message, "Thread message");
             const owner = audience === "shared" ? SHARED : scope.user;
             const kind = handoff ? (handoff.person ? "person" : "agent") : null;
@@ -937,6 +988,14 @@ export function postgres({
                             ELSE t.handed_off END`,
                     [scope.workspace, owner, id, audience, scope.user, kind, handoff?.to ?? null],
                 );
+                if (previousId) {
+                    const { rows } = await c.query<MessageColumns>(
+                        `SELECT id,role,author,body,files,run,at FROM ${t.messages}
+                        WHERE workspace=$1 AND owner=$2 AND thread=$3 AND id=$4 AND author=$5`,
+                        [scope.workspace, owner, id, previousId, scope.user],
+                    );
+                    if (rows[0]) return messageOf(rows[0]);
+                }
                 const inserted = await c.query(
                     `INSERT INTO ${t.messages}(workspace,owner,thread,id,role,author,body,run,at,files)
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
@@ -1078,129 +1137,138 @@ export function postgres({
         // time aborts the signal `fn` got, before the next waiter can take over.
         async serial(workspace, key, fn, options = {}) {
             const { signal } = options;
-            signal?.throwIfAborted();
-            const lock = JSON.stringify([workspace, key]);
-            const topic = "l:" + hash(lock);
-            await ready();
-            // Tickets for one key are taken one transaction at a time, so they commit in the
-            // order of their numbers and a later ticket is never seen before an earlier one.
-            let confirmed = performance.now();
-            const ticket = await transaction(async (c) => {
-                await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-                    schema + "|lock|" + lock,
-                ]);
-                confirmed = performance.now();
-                const { rows } = await c.query<{ ticket: string }>(
-                    `INSERT INTO ${t.locks}(key,expires)
+            return withLockDeadline(key, lockTimeout, signal, async (waiting, check, acquired) => {
+                const lock = JSON.stringify([workspace, key]);
+                const topic = "l:" + hash(lock);
+                await ready();
+                check();
+                // Tickets for one key are taken one transaction at a time, so they commit in the
+                // order of their numbers and a later ticket is never seen before an earlier one.
+                let confirmed = performance.now();
+                const ticket = await transaction(async (c) => {
+                    check();
+                    await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+                        schema + "|lock|" + lock,
+                    ]);
+                    check();
+                    confirmed = performance.now();
+                    const { rows } = await c.query<{ ticket: string }>(
+                        `INSERT INTO ${t.locks}(key,expires)
                     VALUES ($1, clock_timestamp() + $2 * interval '1 millisecond') RETURNING ticket`,
-                    [lock, lockTtl],
-                );
-                if (!rows[0]) throw new AgentkitError("unavailable", "No lock ticket was issued");
-                return rows[0].ticket;
-            });
-            const held = new AbortController();
-            let renewing = false;
-            const lease = { lock, ticket, signal: held.signal, released: false };
-            const lost = (reason: string) => {
-                held.abort(new AgentkitError("unavailable", `Lost the lock "${key}": ${reason}`));
-            };
-            // The pool may never give a renewal a connection. The last confirmed
-            // request's start is a conservative lower bound for the database clock.
-            const expired = () => performance.now() - confirmed >= lockTtl;
-            const expire = () => lost("its ticket expired");
-            let watchdog = setTimeout(expire, lockTtl - (performance.now() - confirmed)).unref();
-            const renewTicket = async () => {
-                if (lease.released || held.signal.aborted || renewing) return;
-                if (expired()) return expire();
-                renewing = true;
-                const sent = performance.now();
-                try {
-                    const result = await pool.query(
-                        `UPDATE ${t.locks}
+                        [lock, lockTtl],
+                    );
+                    check();
+                    if (!rows[0])
+                        throw new AgentkitError("unavailable", "No lock ticket was issued");
+                    return rows[0].ticket;
+                });
+                const held = new AbortController();
+                let renewing = false;
+                const lease = { lock, ticket, signal: held.signal, released: false };
+                const lost = (reason: string) => {
+                    held.abort(
+                        new AgentkitError("unavailable", `Lost the lock "${key}": ${reason}`),
+                    );
+                };
+                // The pool may never give a renewal a connection. The last confirmed
+                // request's start is a conservative lower bound for the database clock.
+                const expired = () => performance.now() - confirmed >= lockTtl;
+                const expire = () => lost("its ticket expired");
+                let watchdog = setTimeout(
+                    expire,
+                    lockTtl - (performance.now() - confirmed),
+                ).unref();
+                const renewTicket = async () => {
+                    if (lease.released || held.signal.aborted || renewing) return;
+                    if (expired()) return expire();
+                    renewing = true;
+                    const sent = performance.now();
+                    try {
+                        const result = await pool.query(
+                            `UPDATE ${t.locks}
                         SET expires=clock_timestamp() + $3 * interval '1 millisecond'
                         WHERE key=$1 AND ticket=$2 AND expires > clock_timestamp()`,
-                        [lock, ticket, lockTtl],
-                    );
-                    if (lease.released || held.signal.aborted) return;
-                    if (result.rowCount !== 1 || expired()) return expire();
-                    confirmed = sent;
+                            [lock, ticket, lockTtl],
+                        );
+                        if (lease.released || held.signal.aborted) return;
+                        if (result.rowCount !== 1 || expired()) return expire();
+                        confirmed = sent;
+                        clearTimeout(watchdog);
+                        watchdog = setTimeout(expire, lockTtl - (performance.now() - sent)).unref();
+                    } catch {
+                        if (!lease.released && expired()) lost("renewing it kept failing");
+                    } finally {
+                        renewing = false;
+                    }
+                };
+                const renew = setInterval(
+                    () => {
+                        renewTicket().catch(expire);
+                    },
+                    Math.max(10, Math.floor(lockTtl / 3)),
+                ).unref();
+                const release = async () => {
+                    lease.released = true;
+                    clearInterval(renew);
                     clearTimeout(watchdog);
-                    watchdog = setTimeout(expire, lockTtl - (performance.now() - sent)).unref();
-                } catch {
-                    if (!lease.released && expired()) lost("renewing it kept failing");
-                } finally {
-                    renewing = false;
-                }
-            };
-            const renew = setInterval(
-                () => {
-                    renewTicket().catch(expire);
-                },
-                Math.max(10, Math.floor(lockTtl / 3)),
-            ).unref();
-            const release = async () => {
-                lease.released = true;
-                clearInterval(renew);
-                clearTimeout(watchdog);
-                await pool
-                    .query(
-                        `WITH gone AS (DELETE FROM ${t.locks}
+                    await pool
+                        .query(
+                            `WITH gone AS (DELETE FROM ${t.locks}
                             WHERE key=$1 AND (ticket=$2 OR expires < clock_timestamp()))
                         SELECT pg_notify($3,$4)`,
-                        [lock, ticket, ...notice(topic)],
-                    )
-                    .catch(() => undefined);
-            };
-            try {
-                const deadline = Date.now() + lockTimeout;
-                let wake = Promise.withResolvers<void>();
-                const stop = subscribe(topic, () => wake.resolve());
+                            [lock, ticket, ...notice(topic)],
+                        )
+                        .catch(() => undefined);
+                };
                 try {
-                    for (;;) {
-                        const head = await pool.query<{ head: string | null; mine: boolean }>(
-                            `SELECT min(ticket) AS head, coalesce(bool_or(ticket=$2),false) AS mine
+                    check();
+                    let wake = Promise.withResolvers<void>();
+                    const stop = subscribe(topic, () => wake.resolve());
+                    try {
+                        for (;;) {
+                            const head = pool.query<{ head: string | null; mine: boolean }>(
+                                `SELECT min(ticket) AS head, coalesce(bool_or(ticket=$2),false) AS mine
                             FROM ${t.locks} WHERE key=$1 AND expires > clock_timestamp()`,
-                            [lock, ticket],
-                        );
-                        const state = head.rows[0];
-                        if (!state?.mine)
-                            throw new AgentkitError(
-                                "unavailable",
-                                `Lost the place in line for "${key}"`,
+                                [lock, ticket],
                             );
-                        if (state.head === ticket) break;
-                        const left = deadline - Date.now();
-                        if (left <= 0)
-                            throw new AgentkitError(
-                                "unavailable",
-                                `Timed out waiting for "${key}" after ${lockTimeout} ms`,
+                            await settled(head, waiting);
+                            const state = (await head).rows[0];
+                            check();
+                            if (!state?.mine)
+                                throw new AgentkitError(
+                                    "unavailable",
+                                    `Lost the place in line for "${key}"`,
+                                );
+                            if (state.head === ticket) break;
+                            await settled(
+                                Promise.race([
+                                    wake.promise,
+                                    delay(LOCK_POLL, undefined, { ref: false }),
+                                ]),
+                                waiting,
                             );
-                        await settled(
-                            Promise.race([
-                                wake.promise,
-                                delay(Math.min(LOCK_POLL, left), undefined, { ref: false }),
-                            ]),
-                            signal,
-                        );
-                        wake = Promise.withResolvers<void>();
+                            check();
+                            wake = Promise.withResolvers<void>();
+                        }
+                    } finally {
+                        stop();
                     }
-                } finally {
-                    stop();
+                } catch (error) {
+                    await release();
+                    throw error;
                 }
-            } catch (error) {
-                await release();
-                throw error;
-            }
-            try {
-                if (expired()) expire();
-                held.signal.throwIfAborted();
-                signal?.throwIfAborted();
-                return await ownership.run([...(ownership.getStore() ?? []), lease], () =>
-                    fn(held.signal),
-                );
-            } finally {
-                await release();
-            }
+                try {
+                    if (expired()) expire();
+                    held.signal.throwIfAborted();
+                    check();
+                    acquired();
+                    return await ownership.run([...(ownership.getStore() ?? []), lease], () =>
+                        fn(held.signal),
+                    );
+                } finally {
+                    await release();
+                }
+            });
         },
         async beat(instance, at) {
             await query(

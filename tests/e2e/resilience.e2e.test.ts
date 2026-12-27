@@ -5,6 +5,8 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { Pool } from "pg";
 import { expect, it } from "vitest";
 import { agent, createRuntime, tool } from "@agentkit/sdk";
+import { createWorker, temporal } from "@agentkit/sdk/temporal";
+import { TEST_TEMPORAL_ADDRESS } from "../support/stack.ts";
 import { postgres } from "@agentkit/sdk/postgres";
 import { scriptedModel, toolCall } from "@agentkit/sdk/testing";
 import { z } from "zod";
@@ -205,5 +207,178 @@ it("keeps an approval open through backend termination and an interrupted Postgr
         await pool.end();
         await link.close();
         await admin.end();
+    }
+});
+
+it.each(["immediate", "graceful"])("handles an approval racing %s shutdown", async (mode) => {
+    const pool = database();
+    const schema = fresh();
+    const store = postgres({ pool, schema });
+    const sdk = createRuntime({ store, scope: buyer, agents: [orders(pool, schema)] });
+    try {
+        await store.migrate();
+        await pool.query(`CREATE TABLE ${schema}.sent(id text,actor text,order_id int)`);
+        const run = sdk.run("orders", "Notify the customer");
+        const [review] = (await run.result).waits;
+        const approval = sdk.approve(review!.id);
+        const check =
+            mode === "immediate"
+                ? expect(approval).rejects.toMatchObject({ code: "unavailable" })
+                : expect(approval).resolves.toMatchObject({
+                      status: "approved",
+                      result: { status: "done" },
+                  });
+        await Promise.all([sdk.close(mode === "graceful" ? { wait: "10s" } : {}), sdk.close()]);
+        await check;
+        expect(await store.alive(0)).toEqual([]);
+        expect((await pool.query(`SELECT * FROM ${schema}.sent`)).rowCount).toBe(
+            mode === "immediate" ? 0 : 1,
+        );
+        const next = createRuntime({ store, scope: buyer, agents: [orders(pool, schema, true)] });
+        try {
+            expect((await next.approve(review!.id)).status).toBe(
+                mode === "immediate" ? "approved" : "already",
+            );
+            expect((await pool.query(`SELECT * FROM ${schema}.sent`)).rows).toEqual([
+                { id: review!.callId, actor: buyer.user, order_id: 42 },
+            ]);
+        } finally {
+            await next.close();
+        }
+    } finally {
+        await sdk.close();
+        await store.close();
+        await pool.end();
+    }
+});
+
+async function blockTable(pool: Pool, table: string, during: () => Promise<void>) {
+    const connection = await pool.connect();
+    try {
+        await connection.query("BEGIN");
+        await connection.query(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+        await during();
+    } finally {
+        await connection.query("ROLLBACK");
+        connection.release();
+    }
+}
+
+it("expires an overdue approval after PostgreSQL recovers without restarting", async () => {
+    const pool = new Pool({
+        connectionString: process.env.TEST_DATABASE_URL,
+        options: "-c lock_timeout=150ms",
+    });
+    const schema = fresh();
+    const store = postgres({ pool, schema });
+    const warnings: string[] = [];
+    const sdk = createRuntime({
+        store,
+        scope: buyer,
+        agents: [orders(pool, schema)],
+        policy: () => ({ waitsExpire: "2s" }),
+        logger: {
+            error() {},
+            warn(_, message) {
+                warnings.push(message);
+            },
+        },
+    });
+    try {
+        await store.migrate();
+        await pool.query(`CREATE TABLE ${schema}.sent(id text,actor text,order_id int)`);
+        const run = sdk.run("orders", "Notify the customer");
+        const [review] = (await run.result).waits;
+        await blockTable(pool, schema + ".sdk_waits", async () => {
+            await expect.poll(() => warnings, { timeout: 10000 }).toContain("Wait expiry failed");
+        });
+        await expect
+            .poll(async () => (await sdk.runs.get(run.id))?.status, { timeout: 10000 })
+            .toBe("done");
+        expect((await sdk.waits.list({ status: "expired" })).map((w) => w.id)).toEqual([
+            review!.id,
+        ]);
+        expect((await sdk.runs.events(run.id)).filter((e) => e.type === "done")).toHaveLength(1);
+        expect((await pool.query(`SELECT * FROM ${schema}.sent`)).rows).toEqual([]);
+    } finally {
+        await sdk.close();
+        await store.close();
+        await pool.end();
+    }
+});
+
+it("keeps sweeping a real Temporal worker's outbox after a database lock timeout", async () => {
+    const pool = new Pool({
+        connectionString: process.env.TEST_DATABASE_URL,
+        options: "-c lock_timeout=200ms",
+    });
+    const schema = fresh();
+    const store = postgres({ pool, schema });
+    const durable = temporal({
+        address: TEST_TEMPORAL_ADDRESS,
+        taskQueue: schema,
+        recoverEvery: 250,
+    });
+    const assistant = agent({
+        name: "support",
+        instructions: "Help",
+        model: scriptedModel(["Ready"]),
+    });
+    const warnings: string[] = [];
+    const sent: string[] = [];
+    const writer = createRuntime({
+        agents: [assistant],
+        store,
+        scope: buyer,
+        async deliver() {
+            throw new Error("temporarily offline");
+        },
+    });
+    try {
+        const run = writer.run(assistant, "Help");
+        expect((await run.result).status).toBe("done");
+        await writer.close();
+        expect(await store.outbox({ run: run.id })).toHaveLength(1);
+        await pool.query(`UPDATE ${schema}.sdk_outbox SET next_at='infinity'`);
+        const worker = createRuntime({
+            agents: [assistant],
+            store,
+            durable,
+            logger: {
+                error() {},
+                warn(_, message) {
+                    warnings.push(message);
+                },
+            },
+            async deliver(item) {
+                if (item.type === "reply") sent.push(item.result.text);
+            },
+        });
+        try {
+            const host = await createWorker(worker);
+            try {
+                await host.worker.runUntil(async () => {
+                    await blockTable(pool, schema + ".sdk_outbox", async () => {
+                        await expect
+                            .poll(() => warnings, { timeout: 10000 })
+                            .toContain("Retrying deliveries failed");
+                    });
+                    await pool.query(`UPDATE ${schema}.sdk_outbox SET next_at=clock_timestamp()`);
+                    await expect
+                        .poll(async () => await store.outbox({ run: run.id }), { timeout: 10000 })
+                        .toEqual([]);
+                    expect(sent).toEqual(["Ready"]);
+                });
+            } finally {
+                await host.close();
+            }
+        } finally {
+            await worker.close();
+        }
+    } finally {
+        await writer.close();
+        await durable.close();
+        await store.close();
+        await pool.end();
     }
 });

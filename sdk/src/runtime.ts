@@ -96,6 +96,9 @@ import {
 } from "./core/errors.ts";
 import {
     MAX_RUN_PAGE,
+    SETTLED_PAGE,
+    type WaitRow,
+    type WaitQuery,
     EVENT_PAGE,
     OUTBOX_PAGE,
     memoryStore,
@@ -403,7 +406,9 @@ type Shared = {
     sweeps: ReturnType<typeof setInterval>[];
     // In-process runs and resumed runs still going, so `close` can wait for them.
     running: Set<Promise<unknown>>;
+    preparing: Set<Promise<unknown>>;
     closed: boolean;
+    interrupted?: AgentkitError;
     named: Map<string, ModelProvider>;
     channels: Map<string, Channel>;
     widgets: Map<string, Widget<unknown>>;
@@ -466,11 +471,14 @@ function later(shared: Shared, id: string, at: number, fn: () => void) {
     clearTimeout(shared.timers.get(id));
     shared.timers.set(id, timer);
 }
-function expireLater(shared: Shared, scope: Actor, wait: Wait) {
-    later(shared, wait.id, Date.parse(wait.expires), () => {
+function expireLater(shared: Shared, scope: Actor, wait: Wait, retry = 0) {
+    if (shared.closed) return;
+    const at = retry ? Date.now() + retry : Date.parse(wait.expires);
+    later(shared, wait.id, at, () => {
         respond(shared, scope, wait.id, { action: "expired" }).catch((error: unknown) => {
-            if (!(error instanceof AgentkitError && error.code === "wait_unavailable"))
-                log(shared, "warn", "Wait expiry failed", { wait: wait.id, err: error });
+            if (error instanceof AgentkitError && error.code === "wait_unavailable") return;
+            log(shared, "warn", "Wait expiry failed", { wait: wait.id, err: error });
+            expireLater(shared, scope, wait, Math.min(RECOVER_EVERY, retry ? retry * 2 : 1000));
         });
     });
 }
@@ -763,6 +771,7 @@ export function createRuntime(
         instance: (config.instance ? config.instance + "#" : "") + randomUUID(),
         sweeps: [],
         running: new Set(),
+        preparing: new Set(),
         closed: false,
         named: new Map(),
         warned: new Set(),
@@ -873,7 +882,14 @@ export function createRuntime(
         }
         shared.targets.set(flow.name, flow);
     }
-    const close = (options?: CloseOptions) => shutdown(shared, options);
+    let closing: Promise<void> | undefined;
+    const close = (options?: CloseOptions) => {
+        closing ??= shutdown(shared, options).catch((error: unknown) => {
+            closing = undefined;
+            throw error;
+        });
+        return closing;
+    };
     const runtime: Runtime | BoundClient =
         "scope" in config && config.scope !== undefined
             ? Object.freeze({ ...clientFor(shared, identity(config.scope)), close })
@@ -994,7 +1010,9 @@ export function createRuntime(
                 } catch (error) {
                     log(shared, "warn", "Looking for runs to resubmit failed", { err: error });
                 }
-                await sweep(shared);
+                await sweep(shared).catch((error: unknown) =>
+                    log(shared, "warn", "Retrying deliveries failed", { err: error }),
+                );
             },
             async expire(actor, id) {
                 const [wait] = await shared.store.waits(actor.workspace, { id });
@@ -1116,13 +1134,16 @@ async function shutdown(shared: Shared, opts: CloseOptions = {}) {
     shared.sweeps = [];
     shared.listeners.clear();
     if (!shared.config.durable) {
-        const running = Promise.allSettled([...shared.running]);
-        if (shared.running.size && wait)
-            await Promise.race([running, delay(wait, undefined, { ref: false })]);
-        for (const controller of shared.active.values())
-            controller.abort(
-                new AgentkitError("interrupted", "The run stopped when its runtime closed"),
-            );
+        if (wait && (shared.running.size || shared.preparing.size))
+            await Promise.race([
+                Promise.allSettled([...shared.running, ...shared.preparing]),
+                delay(wait, undefined, { ref: false }),
+            ]);
+        shared.interrupted = new AgentkitError(
+            "interrupted",
+            "The run stopped when its runtime closed",
+        );
+        for (const controller of shared.active.values()) controller.abort(shared.interrupted);
         await Promise.allSettled([...shared.running]);
     }
     for (const timer of shared.timers.values()) clearTimeout(timer);
@@ -1286,8 +1307,13 @@ async function recoverLocal(shared: Shared) {
         name !== undefined && owner.startsWith(name + "#") && owner !== shared.instance;
     for (const u of candidates) {
         if (shared.closed) return;
-        if (!u.owner || u.owner === shared.instance || (alive.has(u.owner) && !earlier(u.owner)))
+        if (u.owner === shared.instance) {
+            for (const wait of u.waits)
+                if (Date.parse(wait.expires) <= Date.now() && !shared.timers.has(wait.id))
+                    expireLater(shared, u.scope, wait);
             continue;
+        }
+        if (!u.owner || (alive.has(u.owner) && !earlier(u.owner))) continue;
         if (!(await responsible(shared, u))) continue;
         if (shared.closed) return;
         const r = await shared.store.get(u.scope, u.id);
@@ -1887,9 +1913,32 @@ async function respond(
     id: string,
     response: Response,
     follow = true,
+) {
+    if (shared.closed) throw shutDown();
+    // Grace includes validation. Once the claim starts writing, shutdown must drain it.
+    const task = claimWait(shared, actor, id, response, follow, (saving) => {
+        const { preparing, running: active } = shared;
+        (saving ? preparing : active).delete(running);
+        (saving ? active : preparing).add(running);
+    });
+    const running = task.then(({ continued }) => continued);
+    shared.preparing.add(running);
+    const finished = () => {
+        shared.preparing.delete(running);
+        shared.running.delete(running);
+    };
+    running.then(finished, finished);
+    return task;
+}
+async function claimWait(
+    shared: Shared,
+    actor: Actor,
+    id: string,
+    response: Response,
+    follow: boolean,
+    committing: (saving: boolean) => void,
     retry = true,
 ): Promise<{ answer: Answer; continued?: Promise<Result> }> {
-    if (shared.closed) throw shutDown();
     const [open] = await shared.store.waits(actor.workspace, { id });
     const r = open && (await shared.store.get(open.scope, open.wait.run));
     const wait = r?.waits.find((w) => w.id === id && w.status === "open");
@@ -1966,30 +2015,37 @@ async function respond(
     delete r.result;
     r.resumed = wait;
     if (shared.config.durable) r.queued = { version: r.version + 1, at: new Date().toISOString() };
-    // Claim the wait before dispatching any side effect, even across independent workers.
+    else {
+        if (shared.interrupted) throw shutDown();
+        await heartbeat(shared);
+        r.owner = shared.instance;
+    }
+    if (shared.interrupted || (shared.closed && shared.config.durable)) throw shutDown();
+    committing(true);
     try {
         await save(shared.store, r);
     } catch (error) {
         // Someone else answered first: tell this caller, as for any later answer.
         if (internal || !(error instanceof AgentkitError) || error.code !== "conflict") throw error;
+        committing(false);
+        if (shared.interrupted) throw shutDown();
         const settled = await shared.store.wait(actor.workspace, id);
         // A recovering runtime can adopt the wait between reading it and claiming it.
         if (retry && settled?.wait.status === "open")
-            return respond(shared, actor, id, response, follow, false);
+            return claimWait(shared, actor, id, response, follow, committing, false);
         if (!settled || settled.wait.status === "open") throw error;
         return { answer: await already(shared, actor, id) };
     }
     clearTimeout(shared.timers.get(wait.id));
     shared.timers.delete(wait.id);
     const controller = new AbortController();
+    if (shared.interrupted) controller.abort(shared.interrupted);
     shared.active.set(r.id, controller);
     const continued: Promise<Result> = dispatchRun(shared, r, controller.signal, () => {}).finally(
         () => {
             shared.active.delete(r.id);
-            shared.running.delete(continued);
         },
     );
-    shared.running.add(continued);
     const status = wait.status;
     if (!follow) {
         continued.catch((error: unknown) =>
@@ -2055,26 +2111,7 @@ function clientFor(shared: Shared, scope: Actor, from: From = {}): UserClient {
         shared.config.app,
     );
     async function waits(id?: string, filter: WaitFilter = {}) {
-        if (id !== undefined && !id.trim()) return [];
-        const status = waitStatus(filter);
-        const visible: Wait[] = [];
-        for (const row of await store.waits(scope.workspace, {
-            ...(id ? { id } : {}),
-            status,
-            app: shared.config.app ?? "",
-        })) {
-            const w = row.wait;
-            if (!belongs(shared, row)) continue;
-            if (
-                (!filter.kind || w.kind === filter.kind) &&
-                (!filter.thread || row.thread === filter.thread) &&
-                (status !== "open" || live(w)) &&
-                (sameScope(scope, row.scope) ||
-                    (await answerable(shared, scope, w, status !== "open")))
-            )
-                visible.push(w);
-        }
-        return visible.reverse();
+        return (await visibleWaits(shared, scope, id, filter)).map((row) => row.wait);
     }
     const client: UserClient = {
         run<T extends Target>(target: T, input: InputOf<T>, opts: RunOptions = {}) {
@@ -2290,12 +2327,72 @@ const WAIT_STATUSES: WaitStatus[] = [
     "expired",
     "cancelled",
 ];
-function waitStatus(filter: WaitFilter): WaitStatus {
-    options(filter, ["thread", "kind", "status"]);
+async function visibleWaits(
+    shared: Shared,
+    actor: Actor,
+    id: string | undefined,
+    filter: WaitFilter,
+) {
+    if (id !== undefined && !id.trim()) return [];
+    options(filter, ["thread", "kind", "status", "before", "limit"]);
     const status = filter.status ?? "open";
     if (!WAIT_STATUSES.includes(status))
         throw new AgentkitError("invalid_input", "Invalid wait status " + JSON.stringify(status));
-    return status;
+    if (
+        filter.limit !== undefined &&
+        (!Number.isSafeInteger(filter.limit) || filter.limit < 1 || filter.limit > SETTLED_PAGE)
+    )
+        throw new AgentkitError(
+            "invalid_input",
+            "Wait limit must be between 1 and " + SETTLED_PAGE,
+        );
+    if (filter.before !== undefined && (typeof filter.before !== "string" || !filter.before.trim()))
+        throw new AgentkitError("invalid_input", "Expected a wait id for before");
+    const settled = status !== "open";
+    const limit = filter.limit ?? (settled ? SETTLED_PAGE : Infinity);
+    const visible = async (row: WaitRow) =>
+        belongs(shared, row) &&
+        row.wait.status === status &&
+        (!filter.kind || row.wait.kind === filter.kind) &&
+        (!filter.thread || row.thread === filter.thread) &&
+        (settled || live(row.wait)) &&
+        (!actor.user ||
+            sameScope(actor, row.scope) ||
+            (await answerable(shared, actor, row.wait, settled)));
+    const cursor = (row: WaitRow) => ({ created: row.created, run: row.wait.run, id: row.wait.id });
+    const query: WaitQuery = {
+        status,
+        app: shared.config.app ?? "",
+        ...(id ? { id } : {}),
+        ...(settled && actor.user ? { actor: actor.user } : {}),
+        ...(settled && filter.thread ? { thread: filter.thread } : {}),
+        ...(settled && filter.kind ? { kind: filter.kind } : {}),
+    };
+    if (settled && filter.before) {
+        const before = await shared.store.wait(actor.workspace, filter.before);
+        if (!before || !(await visible(before))) return [];
+        query.before = cursor(before);
+    }
+    const rows: WaitRow[] = [];
+    for (;;) {
+        const page = await shared.store.waits(actor.workspace, query);
+        if (query.before && page.some((row) => row.wait.id === query.before?.id))
+            throw new AgentkitError("invalid_record", "Wait cursor did not advance");
+        let index = page.length;
+        if (!settled && filter.before) {
+            index = page.findIndex((row) => row.wait.id === filter.before);
+            const before = page[index];
+            if (!before || !(await visible(before))) return [];
+        }
+        while (index > 0) {
+            const row = must(page[--index], "wait row");
+            if (await visible(row)) rows.push(row);
+            if (rows.length === limit) return rows;
+        }
+        if (!settled || page.length < SETTLED_PAGE) return rows;
+        const oldest = must(page[0], "oldest wait");
+        query.before = cursor(oldest);
+    }
 }
 // In a list, a reviewer lookup that fails hides that one wait instead of failing the list.
 async function answerable(shared: Shared, actor: Actor, wait: Wait, settled: boolean) {
@@ -2386,28 +2483,11 @@ function workspaceClient(shared: Shared, actor: Actor): WorkspaceClient {
             : { ...rest, user: r.scope.user };
     };
     async function waits(id?: string, filter: WaitFilter = {}): Promise<WaitSummary[]> {
-        if (id !== undefined && !id.trim()) return [];
-        const status = waitStatus(filter);
-        return (
-            await store.waits(actor.workspace, {
-                ...(id ? { id } : {}),
-                status,
-                app: shared.config.app ?? "",
-            })
-        )
-            .filter(
-                (open) =>
-                    belongs(shared, open) &&
-                    (status !== "open" || live(open.wait)) &&
-                    (!filter.kind || open.wait.kind === filter.kind) &&
-                    (!filter.thread || open.thread === filter.thread),
-            )
-            .map((open): WaitSummary => {
-                if (own(open)) return open.wait;
-                const { input: _input, answer: _answer, ...rest } = open.wait;
-                return rest;
-            })
-            .reverse();
+        return (await visibleWaits(shared, actor, id, filter)).map((row): WaitSummary => {
+            if (own(row)) return row.wait;
+            const { input: _input, answer: _answer, ...rest } = row.wait;
+            return rest;
+        });
     }
     const runs = readRuns(shared, actor);
     const client: WorkspaceClient = {

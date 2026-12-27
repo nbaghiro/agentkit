@@ -282,6 +282,95 @@ describe("ownership", () => {
         }
     });
 
+    it.each(["first lookup", "retry after adoption"])(
+        "leaves an approval open when reviewer lookup outlives shutdown (%s)",
+        async (phase) => {
+            let adopt = phase === "retry after adoption";
+            const store = memoryStore();
+            const checking = Promise.withResolvers<void>();
+            const members = Promise.withResolvers<string[]>();
+            const mail = agent({
+                name: "mail",
+                instructions: "Send",
+                model: sender,
+                tools: [send()],
+                guardrails: { tools: { send: { approvers: "editors" } } },
+            });
+            const rt = createRuntime({
+                store,
+                agents: [mail],
+                async approvers() {
+                    if (adopt) {
+                        adopt = false;
+                        const [open] = await store.waits(maya.workspace);
+                        const record = await store.get(maya, open!.wait.run);
+                        expect(await store.save({ ...record!, owner: "replacement" })).toBe(true);
+                        return [lee.user];
+                    }
+                    checking.resolve();
+                    return members.promise;
+                },
+            });
+            const run = rt.for(maya).run(mail, "Send");
+            const [wait] = (await run.result).waits;
+            const approval = rt.for(lee).approve(wait!.id);
+            await checking.promise;
+            await rt.close();
+            members.resolve([lee.user]);
+            await expect(approval).rejects.toMatchObject({ code: "unavailable" });
+            expect((await store.wait(maya.workspace, wait!.id))?.wait.status).toBe("open");
+            expect(await store.alive(0)).toEqual([]);
+        },
+    );
+
+    it("drains a claim that is already committing when shutdown begins", async () => {
+        const store = memoryStore();
+        const saving = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const sent: string[] = [];
+        const mail = agent({
+            name: "mail",
+            instructions: "Send",
+            model: sender,
+            tools: [
+                tool({
+                    name: "send",
+                    description: "Send",
+                    effect: "send",
+                    input: z.object({ to: z.string() }),
+                    async run({ to }) {
+                        sent.push(to);
+                        return "sent";
+                    },
+                }),
+            ],
+        });
+        const sdk = createRuntime({
+            scope: maya,
+            agents: [mail],
+            store: {
+                ...store,
+                async save(r, events, deliver) {
+                    if (r.resumed && !r.result) {
+                        saving.resolve();
+                        await release.promise;
+                    }
+                    return store.save(r, events, deliver);
+                },
+            },
+        });
+        const run = sdk.run(mail, "Send");
+        const [wait] = (await run.result).waits;
+        const decision = sdk.approve(wait!.id);
+        await saving.promise;
+        const closing = sdk.close();
+        release.resolve();
+        await closing;
+        expect((await decision).result).toMatchObject({ status: "failed", code: "interrupted" });
+        expect(sent).toEqual([]);
+        expect(await store.alive(0)).toEqual([]);
+    });
+
     it("cannot reclaim an approval after closing during agent loading", async () => {
         const store = memoryStore();
         const mail = agent({

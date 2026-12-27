@@ -327,9 +327,9 @@ export function guard(store: Store): Store {
             jsonText(m, "Memory", "invalid_record", true);
             return store.remember(owner, m);
         },
-        async append(scope, id, audience, m, handoff) {
+        async append(scope, id, audience, m, handoff, previousId) {
             jsonText(m, "Thread message", "invalid_record", true);
-            return store.append(scope, id, audience, m, handoff);
+            return store.append(scope, id, audience, m, handoff, previousId);
         },
     };
 }

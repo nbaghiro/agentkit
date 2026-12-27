@@ -305,6 +305,7 @@ export function resources(store: Store, scope: Actor, authorize?: Permission, ap
         entry: ThreadMessage,
         audience?: Audience,
         handoff?: RunRecord["handoff"],
+        previousId?: string,
     ) {
         const existing = await locate(id);
         const mode = audience ?? existing?.info.audience ?? "private";
@@ -315,7 +316,7 @@ export function resources(store: Store, scope: Actor, authorize?: Permission, ap
             throw new AgentkitError("invalid_input", "Thread audience is fixed");
         if (mode === "shared" && !(await allowed("thread", id, true)))
             throw new AgentkitError("unavailable", "Shared thread unavailable");
-        return store.append(scope, id, mode, entry, handoff);
+        return store.append(scope, id, mode, entry, handoff, previousId);
     }
     const threads = {
         async list() {
@@ -342,14 +343,25 @@ export function resources(store: Store, scope: Actor, authorize?: Permission, ap
             return found ? store.messages(found.owner, id, opts) : [];
         },
         async add(id: string, message: { text: string; audience?: Audience; id?: string }) {
+            const external = message.id ? required(message.id) : undefined;
+            const previous = external && "external:" + scope.user + ":" + external;
+            const ambiguous = external && (external.includes(":") || scope.user.includes(":"));
             const entry: ThreadMessage = {
-                id: message.id ? "external:" + scope.user + ":" + message.id : randomUUID(),
+                id: ambiguous
+                    ? "external-v2:" + JSON.stringify([scope.user, external])
+                    : previous || randomUUID(),
                 role: "user",
                 author: scope.user,
                 text: required(message.text),
                 at: new Date().toISOString(),
             };
-            const stored = await append(id, entry, message.audience);
+            const stored = await append(
+                id,
+                entry,
+                message.audience,
+                undefined,
+                ambiguous ? previous : undefined,
+            );
             if (stored) return stored;
             if (message.id) {
                 const existing = (await threads.messages(id)).find((m) => m.id === entry.id);
