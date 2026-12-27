@@ -206,6 +206,122 @@ describe("loadAgent failures", () => {
 });
 
 describe("ownership", () => {
+    it("leaves a live peer's wait alone when the peer starts during recovery", async () => {
+        const store = memoryStore();
+        const mail = agent({
+            name: "mail",
+            instructions: "Send mail",
+            model: sender,
+            tools: [send()],
+        });
+        const writer = createRuntime({ agents: [mail], scope: maya, store, instance: "writer" });
+        const scanned = Promise.withResolvers<void>();
+        const reader = createRuntime({
+            agents: [mail],
+            instance: "reader",
+            async deliver() {},
+            store: {
+                ...store,
+                async unfinished() {
+                    await writer.run(mail, "Send a").result;
+                    return store.unfinished();
+                },
+                async outbox(filter) {
+                    scanned.resolve();
+                    return store.outbox(filter);
+                },
+            },
+        });
+        try {
+            await scanned.promise;
+            expect(await store.unfinished()).toMatchObject([
+                { status: "waiting", owner: expect.stringMatching(/^writer#/) },
+            ]);
+        } finally {
+            await reader.close();
+            await writer.close();
+        }
+    });
+
+    it("holds concurrent runs until the first heartbeat commits", async () => {
+        const store = memoryStore();
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const mail = agent({
+            name: "mail",
+            instructions: "Send mail",
+            model: sender,
+            tools: [send()],
+        });
+        const sdk = createRuntime({
+            scope: maya,
+            agents: [mail],
+            store: {
+                ...store,
+                async beat(id, at) {
+                    started.resolve();
+                    await release.promise;
+                    await store.beat(id, at);
+                },
+            },
+        });
+        try {
+            const a = sdk.run(mail, "Send a");
+            await started.promise;
+            const b = sdk.run(mail, "Send b");
+            await new Promise((resolve) => setImmediate(resolve));
+            expect(await store.unfinished()).toEqual([]);
+            release.resolve();
+            expect((await Promise.all([a.result, b.result])).map((r) => r.status)).toEqual([
+                "waiting",
+                "waiting",
+            ]);
+        } finally {
+            release.resolve();
+            await sdk.close();
+        }
+    });
+
+    it("cannot reclaim an approval after closing during agent loading", async () => {
+        const store = memoryStore();
+        const mail = agent({
+            name: "mail",
+            instructions: "Send mail",
+            model: sender,
+            tools: [send()],
+        });
+        const first = createRuntime({ store, agents: [mail], scope: maya });
+        const run = first.run(mail, "Send a");
+        const [review] = (await run.result).waits;
+        await first.close();
+        const owner = (await store.get(maya, run.id))?.owner;
+        const loading = Promise.withResolvers<void>();
+        const loaded = Promise.withResolvers<Agent>();
+        const closing = createRuntime({
+            store,
+            async loadAgent() {
+                loading.resolve();
+                return loaded.promise;
+            },
+        });
+        await loading.promise;
+        await closing.close();
+        loaded.resolve(mail);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(await store.alive(0)).toEqual([]);
+        expect((await store.get(maya, run.id))?.owner).toBe(owner);
+
+        const next = createRuntime({ store, agents: [mail], scope: maya, instance: "replacement" });
+        try {
+            await expect
+                .poll(async () => (await store.get(maya, run.id))?.owner)
+                .toMatch(/^replacement#/);
+            expect((await next.approve(review!.id)).result?.status).toBe("done");
+        } finally {
+            await next.close();
+        }
+    });
+
     it("adopts waiting runs of a stopped runtime only when it can run their agent", async () => {
         const store = memoryStore();
         const model = scriptedModel([[toolCall("ask_user", { question: "Which?" }, "q")]]);
