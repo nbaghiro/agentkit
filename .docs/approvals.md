@@ -66,7 +66,7 @@ Each call resolves to an `Answer`: `{ status, run, result? }` once the wait is s
 
 ## Listing
 
-`runtime.waits.list()` returns open waits visible to the scoped actor, optionally filtered by `{ thread, kind }`, newest first, including after a restart. `{ status: "expired" }` (or any other settled status) lists the newest 500 waits settled that way. A product's "waiting on you" list reads it, and so does the Linq handler when a person replies YES or NO in a private chat.
+`runtime.waits.list()` returns open waits visible to the scoped actor, optionally filtered by `{ thread, kind }`, newest first, including after a restart. `{ status: "expired" }` (or any other settled status) lists the newest 500 matching waits the caller can see, ordered by run creation time. For smaller pages use `limit` (1–500). To continue, pass the last wait’s ID as `before` with the same filters. An unknown, hidden or no longer matching cursor returns an empty page. A product's "waiting on you" list reads it, and so does the Linq handler when a person replies YES or NO in a private chat.
 
 ## Connection waits
 

@@ -287,7 +287,7 @@ interface RuntimeConfig {
 }
 ```
 
-`runtime.close({ wait? })` stops a runtime: it takes no new runs or answers and clears its timers. In-process runs still going get up to `wait` to finish (no time by default); the rest stop with code `interrupted`, and the runtime's heartbeat is cleared so another runtime can recover them at once. A client bound with `createRuntime({ scope })` has `close` too.
+`runtime.close({ wait? })` stops a runtime: it takes no new runs or answers and clears its timers. In-process runs and answers already in progress get up to `wait` to finish (no time by default). When that time runs out, answers still being validated fail with `unavailable` and leave the wait open. The runtime interrupts active work, drains claims already being saved and clears its heartbeat. A replacement can then recover open waits. A slow save can extend shutdown beyond the grace period. A client bound with `createRuntime({ scope })` has `close` too.
 
 Unknown role names and model ids, role names outside `^[a-zA-Z0-9_-]{1,64}$`, model ids missing from the catalog or whose key isn't in the environment (without `modelKeys`), retired models, an agent with tools on a model that can't call them, duplicate agent names and duplicate tool names within an agent throw here, at startup. So do agent and tool names outside `^[a-zA-Z0-9_-]{1,64}$` (including the derived `ask_<name>` subagent tools), tool input or `output` schemas that can't be written as JSON Schema, invalid limits and invalid durations. Each message names the agent, tool or value at fault.
 
@@ -456,7 +456,7 @@ API shorthand
 
 ```text
 client.threads.list()  .get(id)  .messages(id, { before?, limit? })  .add(id, { text, audience?, id? })
-client.waits.list({ thread?, kind?, status? }?)  .get(id)
+client.waits.list({ thread?, kind?, status?, limit?, before? }?)  .get(id)
 client.memory.list({ per?, owner? }?)  .search({ query })  .add({ text, per?, owner?, importance? })  .update(id, { text })  .delete(id)
 client.schedules.add(agentOrWorkflowOrName, { every | cron | at, input, overlap?, timezone?, catchup? })  .list()  .pause(id)  .resume(id)  .delete(id)  .runNow(id)
 client.runs.get(id)  .list({ thread?, agent?, status?, before?, limit? }?)  .events(id, { after?, limit? })  .follow(id, { after?, signal? })  .recover(id)  .reconcile(id, { output } | { error } | { retry: true })
@@ -469,7 +469,7 @@ client.export()   client.erase()
 All filters narrow the current scope. Export and erasure apply to the bound user in the bound workspace. `runs.recover` is on the person's client only.
 
 - `runs.list` returns run summaries newest first, 50 a page unless `limit` says otherwise (at most 500). Pass the last run's id as `before` for the next page. `runs.events` returns up to 1000 stored events after `after`. `runs.follow` yields stored events after `after` as they are saved and ends once the run is done or waits on a person with nothing stored after the wait; pass a `signal` to stop it sooner.
-- `waits.list` returns open waits, newest first. With `status` (`"approved"`, `"declined"`, `"answered"`, `"expired"` or `"cancelled"`) it lists the newest 500 waits settled that way instead. `waits.list` and `waits.get` leave out waits past their expiry, even before the expiry timer settles them.
+- `waits.list` returns open waits, newest first. With `status` (`"approved"`, `"declined"`, `"answered"`, `"expired"` or `"cancelled"`) it lists up to 500 visible waits settled that way. Pass `limit` (1–500) to bound either list and the last wait’s ID as `before` for the next page. The cursor must still be visible and match the filters. Open lists and `waits.get` omit overdue waits even before the expiry timer settles them.
 - `threads.list` returns `{ id }` for each thread the person can see.
 - `export()` reads runs a page at a time and returns their summaries, never state or events. `erase()` also takes the person's words out of copies in other people's runs (see [memory](memory.md#retention)).
 - Schedules need a durable driver: without one, `schedules.add` throws `unavailable`.

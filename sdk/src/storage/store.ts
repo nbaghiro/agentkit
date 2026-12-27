@@ -254,7 +254,16 @@ export type Notice = {
 export type QueuedNotice = Notice & { attempts: number };
 export type NoticeFilter = { id?: string; app?: string; after?: string };
 // Waits in a workspace: open ones by default, or those in one status.
-export type WaitQuery = { app?: string; id?: string; status?: WaitStatus };
+export type WaitQuery = {
+    app?: string;
+    id?: string;
+    status?: WaitStatus;
+    // Settled history narrows candidates before paging. Reviewer access is still checked by the runtime.
+    actor?: string;
+    thread?: string;
+    kind?: Wait["kind"];
+    before?: { created: string; run: string; id: string };
+};
 export type UsageFilter = { app?: string; agent?: string; from?: string; to?: string };
 /**
  * Where the runtime keeps runs, events, waits, threads, memories and small values. `memoryStore`
@@ -315,6 +324,7 @@ export interface Store {
         audience: Audience,
         message: ThreadMessage,
         handoff?: Handoff,
+        previousId?: string,
     ): Promise<ThreadMessage | void>;
     messages(
         owner: Actor,
@@ -522,22 +532,34 @@ export function memoryStore(): Store {
         },
         async waits(workspace, query = {}) {
             const { id, status = "open" } = query;
-            if (status !== "open")
+            if (status !== "open") {
+                const compare = (
+                    row: WaitRow,
+                    other: { created: string; run: string; id: string },
+                ) =>
+                    row.created.localeCompare(other.created) ||
+                    row.wait.run.localeCompare(other.run) ||
+                    row.wait.id.localeCompare(other.id);
                 return Array.from(settledWaits.values())
                     .filter(
                         (row) =>
                             row.wait.workspace === workspace &&
                             (query.app === undefined || (row.app ?? "") === query.app) &&
                             row.wait.status === status &&
+                            (query.thread === undefined || row.thread === query.thread) &&
+                            (query.kind === undefined || row.wait.kind === query.kind) &&
+                            (query.actor === undefined ||
+                                row.scope.user === query.actor ||
+                                !!row.wait.approvers) &&
+                            (!query.before || compare(row, query.before) < 0) &&
                             (id === undefined || row.wait.id === id),
                     )
-                    .sort(
-                        (a, b) =>
-                            a.created.localeCompare(b.created) ||
-                            a.wait.run.localeCompare(b.wait.run),
+                    .sort((a, b) =>
+                        compare(a, { created: b.created, run: b.wait.run, id: b.wait.id }),
                     )
                     .slice(-SETTLED_PAGE)
                     .map(copy);
+            }
             return Array.from(runs.values())
                 .filter(
                     (r) =>
@@ -732,7 +754,7 @@ export function memoryStore(): Store {
             }
             return copy(t.info);
         },
-        async append(scope, id, audience, message, handoff) {
+        async append(scope, id, audience, message, handoff, previousId) {
             const owner = audience === "shared" ? shared(scope.workspace) : scope;
             for (const o of [scope, shared(scope.workspace)]) {
                 const t = threads.get(threadKey(o, id));
@@ -746,7 +768,9 @@ export function memoryStore(): Store {
             };
             threads.set(k, t);
             if (!t.info.participants.includes(scope.user)) t.info.participants.push(scope.user);
-            const existing = t.messages.find((m) => m.id === entry.id);
+            const existing = t.messages.find(
+                (m) => m.id === entry.id || (m.id === previousId && m.author === scope.user),
+            );
             if (!existing) t.messages.push(entry);
             if (handoff?.person) {
                 t.info.handedOff = handoff.to;

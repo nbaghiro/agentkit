@@ -93,7 +93,7 @@ The SDK's own journal for a workflow grows with each `ctx` call and is replayed 
 
 A runtime acts on a run it didn't start (resubmitting a job, expiring a wait, retrying a delivery, recovering after a restart) only when it can resolve that run's agent or workflow for the run's scope: registered in `agents` or `workflows`, or returned by `loadAgent`. Several apps can therefore share one store and one schema without touching each other's runs.
 
-The run record is saved before its job reaches Temporal, and a wait is claimed before the resumed job is submitted. A crash or a Temporal outage between the two leaves a saved job with no workflow. Each saved job records the version it was submitted as. Every `recoverEvery`, the worker lists unfinished runs whose job was saved more than a minute ago, has no open wait and no timer, and submits that job again. The workflow id includes the version, so a job that already ran or is running isn't started twice.
+The run record is saved before its job reaches Temporal, and a wait is claimed before the resumed job is submitted. A crash or a Temporal outage between the two leaves a saved job with no workflow. Each saved job records the version it was submitted as. Every `recoverEvery`, the worker lists unfinished runs whose job was saved more than a minute ago, has no open wait and no timer, and submits that job again. The workflow id includes the version, so a job that already ran or is running isn't started twice. The worker runs one recovery pass at a time. If a pass fails, the next interval tries again, including pending outbox deliveries.
 
 `client.runs.recover(id)` still submits one unfinished run by hand. It submits the version the run was last queued at, so on a run whose workflow is still going it joins that workflow rather than starting a second one.
 
@@ -128,7 +128,7 @@ Schedules require a durable driver. Calling `schedules.add` in-process throws `u
 
 ## In-process
 
-Without `durable`, runs execute in the process that started them, with the same engine and journal. Waits are stored, and expiry timers are re-armed in pieces, so a wait can last longer than Node's timer limit of about 24.8 days.
+Without `durable`, runs execute in the process that started them, with the same engine and journal. Waits are stored, and expiry timers are re-armed in pieces, so a wait can last longer than Node's timer limit of about 24.8 days. If expiry fails, the runtime retries after one second and doubles the delay up to 30 seconds. Recovery also checks for overdue waits owned by this runtime with no timer.
 
 With a persistent store, each in-process runtime marks the runs it executes and writes a heartbeat every 20 seconds while it has any. When a runtime starts with a store, and every 30 seconds after, it looks at runs whose runtime has stopped (no heartbeat for a minute, closed, or the same `instance` started again) and that it can resolve, as in "Recovery" above. A run cut off mid-segment ends as `failed` with code `interrupted`. A run waiting on a person is adopted with a versioned save, so exactly one live runtime holds its expiry timer, and an overdue wait expires at once. Then the runtime retries what is left in the outbox. In-process sleeps live in memory, so a run cut off during one also ends as `interrupted`.
 

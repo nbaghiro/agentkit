@@ -9,8 +9,9 @@ import {
     type RunId,
     type RunRecord,
     type Store,
-    type Wait,
+    type ApprovalWait,
 } from "../../../sdk/src/storage/store.ts";
+import { createRuntime } from "../../../sdk/src/runtime.ts";
 import { postgres } from "../../../sdk/src/storage/postgres.ts";
 
 const url = process.env.TEST_DATABASE_URL;
@@ -28,7 +29,7 @@ afterAll(async () => {
 });
 const scope = { workspace: "workspace", user: "user" };
 const tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-function openWait(run: RunId, owner = scope): Wait {
+function openWait(run: RunId, owner = scope): ApprovalWait {
     return {
         run,
         id: newWaitId(),
@@ -272,6 +273,119 @@ describe.each<[string, Store]>([
         expect(all).toEqual(expect.arrayContaining([one!.id, two!.id]));
         expect(all).not.toContain(settled!.id);
     });
+    it("pages visible approval history past 500 newer decisions for other reviewers", async () => {
+        const workspace = randomUUID();
+        const owner = { workspace, user: "buyer" };
+        const sdk = createRuntime({
+            store,
+            async approvers(label) {
+                return label === "finance" ? ["lee"] : ["pat"];
+            },
+        });
+        const buyer = sdk.for(owner);
+        const reviewer = sdk.for({ workspace, user: "lee" });
+        const team = sdk.workspace(workspace);
+        const save = async (
+            user: string,
+            thread: string,
+            label: string,
+            count: number,
+            created: string,
+        ) => {
+            const r = create({
+                scope: { workspace, user },
+                thread,
+                created,
+                waits: [],
+                result: done,
+            });
+            r.waits = Array.from({ length: count }, () => ({
+                ...openWait(r.id, { workspace, user }),
+                status: "approved" as const,
+                approvers: label,
+            }));
+            expect(await store.save(r)).toBe(true);
+            return r.waits[0]!.id;
+        };
+        try {
+            const oldest = await save("buyer", "orders", "finance", 1, "2025-01-01T00:00:00.000Z");
+            const recent = await save("buyer", "orders", "finance", 1, "2025-01-02T00:00:00.000Z");
+            const hidden = await save(
+                "another",
+                "claims",
+                "legal",
+                500,
+                "2025-01-03T00:00:00.000Z",
+            );
+            const status = "approved" as const;
+            expect((await buyer.waits.list({ status })).map((w) => w.id)).toEqual([recent, oldest]);
+            expect((await reviewer.waits.list({ status, limit: 1 })).map((w) => w.id)).toEqual([
+                recent,
+            ]);
+            expect(
+                (await reviewer.waits.list({ status, before: recent })).map((w) => w.id),
+            ).toEqual([oldest]);
+            expect(await reviewer.waits.list({ status, before: hidden })).toEqual([]);
+            expect(await reviewer.waits.list({ status, thread: "claims" })).toEqual([]);
+            expect(await reviewer.waits.list({ status, kind: "question" })).toEqual([]);
+            const orders = await team.waits.list({ status, thread: "orders" });
+            expect(orders.map((w) => w.id)).toEqual([recent, oldest]);
+            expect(orders[0]).not.toHaveProperty("input");
+            const page = await team.waits.list({ status });
+            expect(page).toHaveLength(500);
+            expect(
+                (await team.waits.list({ status, before: page.at(-1)!.id })).map((w) => w.id),
+            ).toEqual([recent, oldest]);
+            await expect(buyer.waits.list({ limit: 501 })).rejects.toMatchObject({
+                code: "invalid_input",
+            });
+        } finally {
+            await sdk.close();
+        }
+    });
+
+    it("deduplicates external thread messages by both author and platform id across upgrades", async () => {
+        const workspace = randomUUID();
+        const rt = createRuntime({ store, authorize: () => true });
+        const first = rt.for({ workspace, user: "team:1" });
+        const second = rt.for({ workspace, user: "team" });
+        try {
+            for (const thread of ["new", "existing"]) {
+                if (thread === "existing")
+                    await store.append({ workspace, user: "team:1" }, thread, "shared", {
+                        role: "user",
+                        id: "external:team:1:status",
+                        text: "First",
+                        author: "team:1",
+                        at: new Date().toISOString(),
+                    });
+                const one = await first.threads.add(thread, {
+                    id: "status",
+                    text: "First",
+                    audience: "shared",
+                });
+                const two = await second.threads.add(thread, {
+                    id: "1:status",
+                    text: "Second",
+                    audience: "shared",
+                });
+                expect(one.id).not.toBe(two.id);
+                expect(await second.threads.add(thread, { id: "1:status", text: "Retry" })).toEqual(
+                    two,
+                );
+                expect(await first.threads.add(thread, { id: "status", text: "Retry" })).toEqual(
+                    one,
+                );
+                expect((await first.threads.messages(thread)).map((m) => m.text)).toEqual([
+                    "First",
+                    "Second",
+                ]);
+            }
+        } finally {
+            await rt.close();
+        }
+    });
+
     it("keeps settled waits for a second answer and drops them on erase", async () => {
         const owner = { workspace: scope.workspace, user: "settled-" + randomUUID() };
         const r = create({ scope: owner });
@@ -694,11 +808,25 @@ describe("postgres", () => {
                 await expect(impatient.serial("w", key, async () => 1)).rejects.toThrow(
                     "Timed out",
                 );
-                expect(await ticketsFor(key)).toEqual(holder);
+                await expect.poll(() => ticketsFor(key)).toEqual(holder);
             });
             expect(await ticketsFor(key)).toEqual([]);
         } finally {
             await impatient.close();
+        }
+    });
+    it("ends the acquisition deadline once the holder starts working", async () => {
+        const holder = postgres({ pool, schema, lockTimeout: 500 });
+        try {
+            await holder.migrate();
+            const value = await holder.serial("w", randomUUID(), async (held) => {
+                await new Promise((resolve) => setTimeout(resolve, 600));
+                held.throwIfAborted();
+                return "done";
+            });
+            expect(value).toBe("done");
+        } finally {
+            await holder.close();
         }
     });
     it("moves a queued caller past a holder that stopped renewing", async () => {
@@ -720,6 +848,64 @@ describe("postgres", () => {
         expect(await queued).toBe("after");
         expect(await ticketsFor(key)).toEqual([]);
     });
+    it("rejects a late ticket when PostgreSQL holds the queue past the deadline", async () => {
+        const key = randomUUID();
+        const lock = JSON.stringify(["w", key]);
+        const contender = postgres({ pool, schema, lockTimeout: 200 });
+        await contender.migrate();
+        const guard = await pool.connect();
+        const effects: string[] = [];
+        try {
+            await guard.query("BEGIN");
+            await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+                schema + "|lock|" + lock,
+            ]);
+            const decision = contender.serial("w", key, async () => effects.push("sent"));
+            await expect(decision).rejects.toThrow("Timed out");
+            await guard.query("COMMIT");
+            await sql.serial("w", key, async () => effects.push("next"));
+            expect(effects).toEqual(["next"]);
+            expect(await ticketsFor(key)).toEqual([]);
+        } finally {
+            await guard.query("ROLLBACK");
+            guard.release();
+            await contender.close();
+        }
+    });
+
+    it("does not execute after the lock deadline when a queue read stalls", async () => {
+        const key = randomUUID();
+        const lock = JSON.stringify(["w", key]);
+        const contender = postgres({ pool, schema, lockTimeout: 2000 });
+        await contender.migrate();
+        const guard = await pool.connect();
+        const effects: string[] = [];
+        try {
+            await guard.query(
+                `INSERT INTO ${schema}.sdk_locks(key,expires) VALUES ($1,'infinity')`,
+                [lock],
+            );
+            const decision = expect(
+                contender.serial("w", key, async () => effects.push("late")),
+            ).rejects.toThrow("Timed out");
+            await expect.poll(() => ticketsFor(key)).toHaveLength(2);
+            await guard.query("BEGIN");
+            await guard.query(`LOCK TABLE ${schema}.sdk_locks IN ACCESS EXCLUSIVE MODE`);
+            await guard.query(
+                `UPDATE ${schema}.sdk_locks SET expires=clock_timestamp() WHERE key=$1 AND expires='infinity'`,
+                [lock],
+            );
+            await decision;
+            await guard.query("COMMIT");
+            await expect.poll(() => ticketsFor(key), { timeout: 5000 }).toEqual([]);
+            expect(effects).toEqual([]);
+        } finally {
+            await guard.query("ROLLBACK");
+            guard.release();
+            await contender.close();
+        }
+    });
+
     it("tells a watcher in another process about saved events through one listener", async () => {
         const other = new Pool({ connectionString: url });
         const writer = postgres({ pool: other, schema });

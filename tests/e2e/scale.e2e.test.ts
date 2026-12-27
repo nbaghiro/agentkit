@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks";
 import { Pool } from "pg";
 import { expect, it } from "vitest";
 import { z } from "zod";
-import { agent, createRuntime, tool } from "@agentkit/sdk";
+import { agent, askUser, createRuntime, tool } from "@agentkit/sdk";
 import { postgres } from "@agentkit/sdk/postgres";
 import { scriptedModel, toolCall, type Script } from "@agentkit/sdk/testing";
 
@@ -307,3 +307,50 @@ it(`isolates shuffled users, approvals and remembered grants in shared storage (
         await pool.end();
     }
 }, 60_000);
+
+it("keeps a customer's answered questions visible after 500 newer answers by a teammate", async () => {
+    const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL, max: 16 });
+    const schema = "sdk_" + randomUUID().replaceAll("-", "");
+    const store = postgres({ pool, schema });
+    const respond: Script = (request) =>
+        request.messages.at(-1)?.content.some((c) => c.type === "tool_result")
+            ? "Saved"
+            : [toolCall("ask_user", { question: "Which calendar?" }, "calendar")];
+    const planner = agent({
+        name: "planner",
+        instructions: "Confirm the preferred calendar",
+        tools: [askUser],
+        model: scriptedModel(Array.from({ length: 502 * 2 }, () => respond)),
+    });
+    const runtime = createRuntime({ store, agents: [planner] });
+    const member = (user: string) => runtime.for({ workspace: "team", user });
+    const ask = async (user: string) => {
+        const sdk = member(user);
+        const result = await sdk.run(planner, "Schedule a meeting").result;
+        const wait = result.waits[0]!;
+        expect(wait.kind).toBe("question");
+        expect((await sdk.answer(wait.id, "work")).result?.text).toBe("Saved");
+        return wait.id;
+    };
+    try {
+        await store.migrate();
+        const first = await ask("alice");
+        const second = await ask("alice");
+        for (let i = 0; i < 20; i++)
+            await Promise.all(Array.from({ length: 25 }, () => ask("bob")));
+        const status = "answered" as const;
+        const alice = member("alice");
+        const bob = await member("bob").waits.list({ status });
+        expect(bob).toHaveLength(500);
+        expect((await alice.waits.list({ status })).map((w) => w.id)).toEqual([second, first]);
+        expect(
+            (await alice.waits.list({ status, before: second, limit: 1 })).map((w) => w.id),
+        ).toEqual([first]);
+        expect(await alice.waits.list({ status, before: bob[0]!.id })).toEqual([]);
+    } finally {
+        await runtime.close();
+        await store.close();
+        await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+        await pool.end();
+    }
+}, 120_000);

@@ -77,6 +77,8 @@ export interface Runs<R> {
 // Open waits by default. Another status lists the newest 500 waits settled that way, for
 // history such as past approvals.
 export type WaitFilter = {
+    before?: string | undefined;
+    limit?: number | undefined;
     thread?: string | undefined;
     kind?: Wait["kind"] | undefined;
     status?: WaitStatus | undefined;

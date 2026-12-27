@@ -48,7 +48,7 @@ const messages = await client.threads.messages(id, { limit: 50 });
 
 `run` with `thread` is the only way to start work in a thread. Passing the agent by name lets a handoff take effect: if the thread was handed to another agent, the run goes to that holder. Passing an agent object always runs that agent. Each queued message keeps the scope of its own speaker, even if another person starts a run in that thread.
 
-`threads.add(id, { text, audience?, id? })` returns the stored message. An `id` from the platform makes the add idempotent for that person, so a channel's retry doesn't store the line twice. `threads.list()` returns `{ id }` for each thread the person can see, and `threads.get(id)` returns the `Thread` above.
+`threads.add(id, { text, audience?, id? })` returns the stored message. An `id` from the platform makes the add idempotent for that person, so a channel's retry doesn't store the line twice. User and platform IDs may both contain colons. Retries also check the older message ID format for the same author. `threads.list()` returns `{ id }` for each thread the person can see, and `threads.get(id)` returns the `Thread` above.
 
 ### Visibility and pagination
 
