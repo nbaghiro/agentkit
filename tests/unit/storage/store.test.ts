@@ -677,22 +677,48 @@ describe("postgres", () => {
             await fast.close();
         }
     });
-    it("moves past a holder that stopped renewing, and gives up after lockTimeout", async () => {
+    async function ticketsFor(key: string) {
+        const { rows } = await pool.query<{ ticket: string }>(
+            `SELECT ticket FROM ${schema}.sdk_locks WHERE key=$1 ORDER BY ticket`,
+            [JSON.stringify(["w", key])],
+        );
+        return rows.map((row) => row.ticket);
+    }
+    it("times out behind a live holder and removes only the waiting ticket", async () => {
+        const key = randomUUID();
+        const impatient = postgres({ pool, schema, lockTimeout: 100 });
+        try {
+            await sql.serial("w", key, async () => {
+                const holder = await ticketsFor(key);
+                expect(holder).toHaveLength(1);
+                await expect(impatient.serial("w", key, async () => 1)).rejects.toThrow(
+                    "Timed out",
+                );
+                expect(await ticketsFor(key)).toEqual(holder);
+            });
+            expect(await ticketsFor(key)).toEqual([]);
+        } finally {
+            await impatient.close();
+        }
+    });
+    it("moves a queued caller past a holder that stopped renewing", async () => {
         const key = randomUUID();
         const lock = JSON.stringify(["w", key]);
-        await pool.query(
-            `INSERT INTO ${schema}.sdk_locks(key,expires)
-            VALUES ($1, clock_timestamp() + interval '300 milliseconds')`,
+        const holder = await pool.query<{ ticket: string }>(
+            `INSERT INTO ${schema}.sdk_locks(key, expires) VALUES ($1, 'infinity') RETURNING ticket`,
             [lock],
         );
-        const impatient = postgres({ pool, schema, lockTimeout: 100 });
-        await expect(impatient.serial("w", key, async () => 1)).rejects.toThrow("Timed out");
-        const started = Date.now();
-        expect(await sql.serial("w", key, async () => "after")).toBe("after");
-        expect(Date.now() - started).toBeLessThan(3000);
-        const { rows } = await pool.query(`SELECT * FROM ${schema}.sdk_locks WHERE key=$1`, [lock]);
-        expect(rows).toEqual([]);
-        await impatient.close();
+        const queued = sql.serial("w", key, async () => "after");
+        try {
+            await expect.poll(() => ticketsFor(key), { timeout: 5000 }).toHaveLength(2);
+        } finally {
+            await pool.query(
+                `UPDATE ${schema}.sdk_locks SET expires=clock_timestamp() WHERE key=$1 AND ticket=$2`,
+                [lock, holder.rows[0]!.ticket],
+            );
+        }
+        expect(await queued).toBe("after");
+        expect(await ticketsFor(key)).toEqual([]);
     });
     it("tells a watcher in another process about saved events through one listener", async () => {
         const other = new Pool({ connectionString: url });
