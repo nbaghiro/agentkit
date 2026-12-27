@@ -708,6 +708,12 @@ export function memoryStore(): Store {
             const stored = log.get(run);
             if (!r || !stored || !sameScope(scope, r.scope)) return;
             const changed = new Map(toJson(events, "Run events").map((e) => [e.seq, e]));
+            for (const event of changed.values()) {
+                if (event.type !== "wait" || event.wait.review !== "output") continue;
+                const row = settledWaits.get(event.wait.id);
+                if (row?.wait.run === run && row.wait.status === event.wait.status)
+                    row.wait.input = copy(event.wait.input);
+            }
             if (r.thread) {
                 const owner = r.audience === "shared" ? shared(scope.workspace) : scope;
                 const reply = threads

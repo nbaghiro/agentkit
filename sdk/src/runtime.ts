@@ -119,7 +119,7 @@ import {
     type Wait,
     type WaitStatus,
 } from "./storage/store.ts";
-import { runWorkflow, type Workflow } from "./workflows/workflow.ts";
+import { runWorkflow, workflowInput, type Workflow } from "./workflows/workflow.ts";
 import { clean, jsonText, toJson } from "./core/json.ts";
 import { guard } from "./storage/records.ts";
 import { register } from "./core/internal.ts";
@@ -1762,26 +1762,11 @@ function start(
             "unknown_target",
             `Unknown agent or workflow ${JSON.stringify(name)}: register it in agents or workflows`,
         );
-    // A workflow keeps its input as JSON and validates it again each time it runs, so the body
-    // sees the same value in memory, in Postgres and on replay.
-    const stored = "run" in a ? toJson(input, `Input for workflow "${a.name}"`) : undefined;
-    const validated = "run" in a ? a.input["~standard"].validate(stored) : undefined;
-    if (validated && "then" in validated) {
-        validated.catch(() => undefined);
-        throw new AgentkitError(
-            "invalid_config",
-            `Workflow "${a.name}" input validation must be synchronous`,
-        );
-    }
-    if (validated?.issues) {
-        const issues = toIssues(validated.issues);
-        throw new AgentkitError(
-            "invalid_input",
-            `Invalid input for workflow "${a.name}": ${describeIssues(issues)}`,
-            { issues },
-        );
-    }
-    const given = validated ? undefined : agentInput(input, a.name);
+    const stored =
+        "run" in a
+            ? workflowInput(a, input, (text) => checkSize(shared, text, "Input"))
+            : undefined;
+    const given = "run" in a ? undefined : agentInput(input, a.name);
     if (given) {
         checkSize(shared, given.text, "Input");
         toJson(given, "Input");
@@ -1793,7 +1778,7 @@ function start(
         scope,
         input: given?.text ?? "",
         ...(given?.files?.length ? { files: given.files } : {}),
-        ...(validated ? { workflow: { input: stored, entries: [] } } : {}),
+        ...("run" in a ? { workflow: { input: stored, entries: [] } } : {}),
         created: new Date().toISOString(),
         version: 0,
         seq: 0,
@@ -2451,6 +2436,8 @@ function readRuns(shared: Shared, scope: Scope) {
             const after = opts.after ?? 0;
             if (!Number.isSafeInteger(after) || after < 0)
                 throw new AgentkitError("invalid_input", "Invalid after " + JSON.stringify(after));
+            const signal = opts.signal ?? new AbortController().signal;
+            if (signal.aborted) return;
             const r = await store.get(scope, id);
             if (
                 !r ||
@@ -2458,15 +2445,21 @@ function readRuns(shared: Shared, scope: Scope) {
                 (r.result && r.result.status !== "waiting" && after >= r.seq)
             )
                 return;
-            const signal = opts.signal ?? new AbortController().signal;
-            yield* tail(
+            // A live cursor can be ahead of storage. Still observe the next segment boundary.
+            const events = tail(
                 store,
                 scope,
                 id,
-                after,
+                Math.min(after, r.seq),
                 signal,
-                (e) => e.type === "done" || (e.type === "wait" && e.wait.status === "open"),
+                (e) =>
+                    !e.parent &&
+                    (e.type === "done" || (e.type === "wait" && e.wait.status === "open")),
             );
+            for await (const event of events) {
+                if (signal.aborted) return;
+                if (event.seq > after) yield event;
+            }
         },
     };
 }

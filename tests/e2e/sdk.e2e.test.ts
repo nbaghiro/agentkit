@@ -754,6 +754,101 @@ it("keeps identical approvals and grants separate across apps on one store", asy
     }
 });
 
+it.each(["search_thread", "search_memories", "list_memories"])(
+    "removes a departing teammate's %s results across restart before the next model call",
+    async (name) => {
+        const secret = "Dock C - after-hours access";
+        const kept = "Dock B - visitor access";
+        const model = await assistantModel([
+            {
+                prompt: "Prepare the access brief",
+                forbid: [secret],
+                reply: {
+                    id: "lookup",
+                    name,
+                    input: name === "list_memories" ? {} : { query: "Dock" },
+                },
+            },
+            {
+                result: { id: "lookup" },
+                check(body) {
+                    const history = JSON.stringify(body.messages);
+                    expect(history).toContain(secret);
+                    expect(history).toContain(kept);
+                },
+                reply: {
+                    id: "audience",
+                    name: "ask_user",
+                    input: { question: "Who is visiting?" },
+                },
+            },
+            {
+                result: { id: "audience", content: "Contractors" },
+                forbid: [secret],
+                check: (body) => expect(JSON.stringify(body.messages)).toContain(kept),
+                reply: "Meet at Dock B.",
+            },
+        ]);
+        const assistant = agent({
+            name: "concierge",
+            instructions: "Look up the access plan",
+            tools: [askUser],
+            memory: {
+                history: { recent: 1, search: true },
+                memories: { per: "workspace", tools: true, recall: { important: 0, relevant: 0 } },
+            },
+            model,
+        });
+        const store = postgres({ pool, schema });
+        const open = () =>
+            createRuntime({
+                agents: [assistant],
+                store,
+                authorize: () => true,
+                tracePrompts: true,
+            });
+        const first = open();
+        onTestFinished(() => first.close());
+        const author = first.for(reviewer),
+            reader = first.for(requester);
+        const room = { thread: "loading", audience: "shared" } as const;
+        if (name === "search_thread") {
+            await author.threads.add(room.thread, {
+                text: secret,
+                audience: room.audience,
+                id: "access:1",
+            });
+            await reader.threads.add(room.thread, { text: kept });
+            await reader.threads.add(room.thread, { text: "Time for a shift change" });
+        } else {
+            await author.memory.add({ per: "workspace", text: secret });
+            await reader.memory.add({ per: "workspace", text: kept });
+        }
+        const run = reader.run(assistant, "Prepare the access brief", room);
+        const [wait] = (await run.result).waits;
+        expect(wait?.kind).toBe("question");
+        expect(JSON.stringify(await reader.runs.events(run.id))).toContain(secret);
+        await first.close();
+
+        const next = open();
+        onTestFinished(() => next.close());
+        const user = next.for(requester);
+        const leaving = next.for(reviewer);
+        for (const note of await leaving.memory.list())
+            if (note.author === reviewer.user) await leaving.memory.delete(note.id);
+        await leaving.erase();
+        const saved = JSON.stringify([
+            await store.get(requester, run.id),
+            await user.runs.events(run.id),
+        ]);
+        expect(saved).not.toContain(secret);
+        expect(saved).not.toContain("access:1");
+        expect(saved).toContain(kept);
+        expect((await user.answer(wait!.id, "Contractors")).result?.text).toBe("Meet at Dock B.");
+        expect(JSON.stringify(await user.runs.events(run.id))).not.toContain(secret);
+    },
+);
+
 it("erases recalled workspace notes from old prompts after source deletion", async () => {
     const reader = agent({
         name: "reader",

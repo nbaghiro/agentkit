@@ -890,6 +890,12 @@ export function postgres({
                     FROM unnest($2::int[], $3::jsonb[]) AS v(seq,data), ${t.runs} r
                     WHERE e.run=$1 AND e.seq=v.seq AND r.id=e.run AND r.workspace=$4 AND r.actor=$5
                     RETURNING e.data, r.thread, r.actor
+                ), reviews AS (
+                    UPDATE ${t.waits} w SET data=jsonb_set(w.data,'{input}',c.data->'wait'->'input')
+                    FROM changed c
+                    WHERE w.run=$1 AND w.id::text=c.data->'wait'->>'id'
+                        AND c.data->>'type'='wait' AND c.data->'wait'->>'review'='output'
+                        AND w.data->>'status'=c.data->'wait'->>'status' AND w.data->>'status'<>'open'
                 )
                 UPDATE ${t.messages} m SET body=c.data->'result'->>'text' FROM changed c
                 WHERE m.workspace=$4 AND m.owner IN ('',c.actor) AND m.thread=c.thread

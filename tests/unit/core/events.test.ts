@@ -240,7 +240,21 @@ describe.each(stores)("events on the %s store", (_, make) => {
         const open: RunEvent[] = [];
         for await (const e of client.runs.follow(run.id)) open.push(e);
         expect(open.at(-1)).toMatchObject({ type: "wait", wait: { status: "open" } });
+        const stop = new AbortController();
+        const replay = client.runs.follow(run.id, { signal: stop.signal });
+        expect((await replay.next()).value).toEqual(open[0]);
+        stop.abort();
+        expect((await replay.next()).done).toBe(true);
+        expect((await client.runs.follow(run.id, { signal: stop.signal }).next()).done).toBe(true);
+
+        const cursor = open.at(-1)!.seq;
+        const resume = client.runs.follow(run.id, { after: cursor });
+        const next = resume.next();
+        const future = client.runs.follow(run.id, { after: cursor + 100 }).next();
         await client.approve(wait.id);
+        expect((await next).value).toMatchObject({ type: "wait", wait: { status: "approved" } });
+        await resume.return(undefined);
+        expect((await future).done).toBe(true);
         const all: RunEvent[] = [];
         for await (const e of client.runs.follow(run.id)) all.push(e);
         expect(all.at(-1)?.type).toBe("done");

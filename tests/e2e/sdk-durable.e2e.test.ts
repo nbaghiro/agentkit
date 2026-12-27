@@ -52,10 +52,17 @@ it("dispatches through Temporal, expires a wait, and fires a scoped schedule", a
             return ctx.step("report", async () => (ctx.user ?? "workspace") + " " + q);
         },
     });
+    const unsupported = workflow({
+        name: "async_schema",
+        input: z.string().refine(async () => true),
+        async run(_, q) {
+            return q;
+        },
+    });
     const config = {
         agents: [a],
         maxInput: 100,
-        workflows: [flow],
+        workflows: [flow, unsupported],
         store,
         policy: (): Policy => ({ waitsExpire: "3s" }),
     };
@@ -96,6 +103,12 @@ it("dispatches through Temporal, expires a wait, and fires a scoped schedule", a
             await expect(
                 sdk.schedules.add(a, { every: "1h", input: "x".repeat(101) }),
             ).rejects.toMatchObject({ code: "invalid_input" });
+            await expect(
+                sdk.schedules.add(flow, { every: "1h", input: "x".repeat(101) }),
+            ).rejects.toMatchObject({ code: "invalid_input" });
+            await expect(
+                sdk.schedules.add(unsupported, { every: "1h", input: "summary" }),
+            ).rejects.toMatchObject({ code: "invalid_config" });
             expect(await sdk.schedules.list()).toEqual([]);
             const schedule = await sdk.schedules.add(flow, { every: "1h", input: "summary" });
             try {

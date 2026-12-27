@@ -11,7 +11,8 @@ import {
     type Store,
     type ApprovalWait,
 } from "../../../sdk/src/storage/store.ts";
-import { createRuntime } from "../../../sdk/src/runtime.ts";
+import { agent, ask, createRuntime } from "../../../sdk/src/runtime.ts";
+import { scriptedModel, toolCall } from "../../../sdk/src/testing.ts";
 import { postgres } from "../../../sdk/src/storage/postgres.ts";
 
 const url = process.env.TEST_DATABASE_URL;
@@ -273,6 +274,64 @@ describe.each<[string, Store]>([
         expect(all).toEqual(expect.arrayContaining([one!.id, two!.id]));
         expect(all).not.toContain(settled!.id);
     });
+    it.each(["open", "approved"] as const)(
+        "erases attributed lookup rows from %s output reviews",
+        async (status) => {
+            const workspace = randomUUID();
+            const owner = { workspace, user: "maya" };
+            const model = scriptedModel([[toolCall("list_memories", {}, "locations")], "Ready"]);
+            const bot = agent({
+                name: "directory",
+                instructions: "List locations",
+                memory: {
+                    memories: {
+                        per: "workspace",
+                        tools: true,
+                        recall: { important: 0, relevant: 0 },
+                    },
+                },
+                guardrails: { afterTool: () => ask() },
+                model,
+            });
+            const runtime = createRuntime({
+                store,
+                agents: [bot],
+                authorize: () => true,
+                tracePrompts: true,
+            });
+            const author = runtime.for({ workspace, user: "lee" });
+            const client = runtime.for(owner);
+            try {
+                const removed = await author.memory.add({
+                    text: "Gate code 1234",
+                    per: "workspace",
+                });
+                const kept = await client.memory.add({ text: "West gate", per: "workspace" });
+                const run = client.run(bot, "Find the gate");
+                const review = (await run.result).waits[0]!;
+                expect(review).toMatchObject({ review: "output", input: [removed, kept] });
+                if (status === "approved") await client.approve(review.id);
+                await author.erase();
+                expect((await client.waits.list({ status }))[0]?.input).toEqual(["[erased]", kept]);
+                if (status === "open") await client.approve(review.id);
+                expect((await client.runs.get(run.id))?.result?.text).toBe("Ready");
+                expect((await client.waits.list({ status: "approved" }))[0]?.input).toEqual([
+                    "[erased]",
+                    kept,
+                ]);
+                expect(
+                    JSON.stringify([
+                        await store.get(owner, run.id),
+                        await client.runs.events(run.id),
+                    ]),
+                ).not.toContain(removed.text);
+                if (status === "open")
+                    expect(JSON.stringify(model.requests.at(-1))).not.toContain(removed.text);
+            } finally {
+                await runtime.close();
+            }
+        },
+    );
     it("pages visible approval history past 500 newer decisions for other reviewers", async () => {
         const workspace = randomUUID();
         const owner = { workspace, user: "buyer" };

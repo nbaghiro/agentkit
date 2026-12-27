@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { postgres } from "@agentkit/sdk/postgres";
 import { readFileSync } from "node:fs";
 import { expect, it, onTestFinished } from "vitest";
 import { z } from "zod";
@@ -90,9 +93,89 @@ for (const name of Object.keys(adapters) as Provider[]) {
         expect(text.join("")).toBe(answer);
         expect(reads).toEqual([42]);
     });
-}
 
-for (const name of ["anthropic", "openai", "google", "compatible"] as const) {
+    it(name + " posts a corrected shipment once after review and restart", async () => {
+        const body = "Box 42 ships on Tuesday";
+        const api = await endpoint(name, [
+            {
+                prompt: "Notify the buyer",
+                reply: {
+                    id: "notify_42",
+                    name: "notify",
+                    input: { body: "Box 42 ships on Monday" },
+                },
+            },
+            {
+                result: { id: "notify_42", content: { sent: body } },
+                forbid: ["internal-receipt"],
+                reply: "Buyer notified.",
+            },
+        ]);
+        const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+        const schema = "sdk_" + randomUUID().replaceAll("-", "");
+        const store = postgres({ pool, schema });
+        const assistant = agent({
+            name: "dispatch",
+            instructions: "Notify the buyer",
+            model: api.model,
+            guardrails: { tools: { notify: { approvers: "shipping" } } },
+            tools: [
+                tool({
+                    name: "notify",
+                    description: "Send shipment update",
+                    effect: "send",
+                    input: z.object({ body: z.string().trim() }),
+                    async run({ body }, ctx) {
+                        await pool.query(`INSERT INTO ${schema}.notifications VALUES ($1,$2)`, [
+                            ctx.user,
+                            body,
+                        ]);
+                        return { sent: body, receipt: "internal-receipt" };
+                    },
+                    toModel: ({ sent }) => ({ sent }),
+                }),
+            ],
+        });
+        const open = () =>
+            createRuntime({ agents: [assistant], store, approvers: async () => ["lee"] });
+        const first = open();
+        const reviewer = { ...scope, user: "lee" };
+        try {
+            await store.migrate();
+            await pool.query(`CREATE TABLE ${schema}.notifications(actor text,body text)`);
+            const run = first.for(scope).run(assistant, "Notify the buyer");
+            const [draft] = (await run.result).waits;
+            await first.for(reviewer).approve(draft!.id, { edits: { body: " " + body + " " } });
+            const [corrected] = await first.for(reviewer).waits.list();
+            expect(corrected?.input).toEqual({ body });
+            expect(corrected?.id).not.toBe(draft!.id);
+            expect((await pool.query(`SELECT * FROM ${schema}.notifications`)).rows).toEqual([]);
+            await first.close();
+            const next = open();
+            try {
+                const review = next.for(reviewer);
+                expect((await review.approve(draft!.id)).status).toBe("already");
+                const decisions = await Promise.all([
+                    review.approve(corrected!.id),
+                    review.approve(corrected!.id),
+                ]);
+                expect(decisions.map((d) => d.status).sort()).toEqual(["already", "approved"]);
+                expect((await next.for(scope).runs.get(run.id))?.result?.text).toBe(
+                    "Buyer notified.",
+                );
+                expect((await pool.query(`SELECT * FROM ${schema}.notifications`)).rows).toEqual([
+                    { actor: scope.user, body },
+                ]);
+            } finally {
+                await next.close();
+            }
+        } finally {
+            await first.close();
+            await store.close();
+            await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+            await pool.end();
+        }
+    });
     it(
         name + " retries an overloaded model and never repeats a tool on interrupted completion",
         async () => {
