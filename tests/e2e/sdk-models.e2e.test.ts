@@ -4,7 +4,7 @@ import { postgres } from "@agentkit/sdk/postgres";
 import { readFileSync } from "node:fs";
 import { expect, it, onTestFinished } from "vitest";
 import { z } from "zod";
-import { agent, createRuntime, tool } from "@agentkit/sdk";
+import { agent, createRuntime, memoryStore, tool, type ModelProvider } from "@agentkit/sdk";
 import { anthropic } from "@agentkit/sdk/anthropic";
 import { google } from "@agentkit/sdk/google";
 import { openai } from "@agentkit/sdk/openai";
@@ -467,3 +467,50 @@ it("does not silently pass an incomplete conversation", async () => {
     const api = await modelServer("responses", modelName, [ask]);
     await expect(api.close()).rejects.toThrow("unused exchanges");
 });
+
+it.each([true, false])(
+    "resumes a reviewed shipment after redeploy (active model retained: %s)",
+    async (retained) => {
+        const first = await endpoint("openai", [{ prompt: "Ship box 42", reply: { status: 403 } }]);
+        const fallback = await endpoint("compatible", [
+            { prompt: "Ship box 42", reply: { id: "ship_42", name: "ship", input: { box: 42 } } },
+            ...(retained ? [{ result: { id: "ship_42", content: "sent" }, reply: "Shipped" }] : []),
+        ]);
+        const shipments: number[] = [];
+        const ship = tool({
+            name: "ship",
+            description: "Ship a box",
+            effect: "send",
+            input: z.object({ box: z.number() }),
+            async run({ box }) {
+                shipments.push(box);
+                return "sent";
+            },
+        });
+        const store = memoryStore();
+        const open = (model: ModelProvider | [ModelProvider, ModelProvider]) => {
+            const worker = agent({
+                name: "warehouse",
+                model,
+                instructions: "Handle shipments",
+                tools: [ship],
+            });
+            const runtime = createRuntime({ agents: [worker], scope, store });
+            onTestFinished(() => runtime.close());
+            return runtime;
+        };
+        const initial = open([first.model, fallback.model]);
+        const [wait] = (await initial.run("warehouse", "Ship box 42").result).waits;
+        expect(wait?.tool).toBe("ship");
+        await initial.close();
+        const next = open(retained ? fallback.model : first.model);
+        const { result } = await next.approve(wait!.id);
+        expect(shipments).toEqual(retained ? [42] : []);
+        expect((await next.runs.get(wait!.run))?.result).toEqual(result);
+        expect(result).toMatchObject(
+            retained
+                ? { status: "done", text: "Shipped" }
+                : { status: "failed", code: "replay_mismatch" },
+        );
+    },
+);

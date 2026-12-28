@@ -98,7 +98,9 @@ export function waitWidget(
                     ? `${agent} wants you to review what ${wait.tool} returned.`
                     : wait.review === "reply"
                       ? `${agent} wants you to review its reply.`
-                      : `${agent} wants to use ${wait.tool}.`;
+                      : wait.connection
+                        ? `${agent} wants to use ${wait.tool} via ${wait.connection}.`
+                        : `${agent} wants to use ${wait.tool}.`;
             const signed = links ? signLink(links, wait.id, person, wait.expires) : undefined;
             const answer = typedYes(wait)
                 ? "Reply YES to approve or NO to decline."
@@ -308,7 +310,12 @@ export type Destination = { channel: Channel; place: Place };
 export async function post(
     dest: Destination,
     message: Outbound,
-    ctx: { scope: Actor; signal: AbortSignal; optedOut: boolean; retry?: boolean },
+    ctx: {
+        scope: Actor;
+        signal: AbortSignal;
+        optedOut: boolean | (() => Promise<boolean>);
+        retry?: boolean;
+    },
     replace?: Sent,
     log?: (message: string, data: Record<string, unknown>) => void,
 ): Promise<Sent> {
@@ -316,17 +323,19 @@ export async function post(
         key: message.key,
         scope: ctx.scope,
         signal: ctx.signal,
-        optedOut: ctx.optedOut,
+        optedOut: typeof ctx.optedOut === "function" ? await ctx.optedOut() : ctx.optedOut,
         retry: ctx.retry ?? false,
     };
     const { channel: ch } = dest;
-    if (ctx.optedOut && !message.keyword)
+    if (send.optedOut && !message.keyword)
         throw new ChannelError("opted_out", "The person has opted out of messages");
     if (replace && ch.edit && replace.ids.length)
         try {
             return await ch.edit(replace, message, dest.place, send);
         } catch (error) {
             if (!(error instanceof ChannelError) || error.kind !== "rejected") throw error;
+            if (typeof ctx.optedOut === "function" && (await ctx.optedOut()) && !message.keyword)
+                throw new ChannelError("opted_out", "The person has opted out of messages");
             log?.("An edit was refused; sending a new message", {
                 channel: ch.name,
                 key: message.key,
@@ -337,6 +346,7 @@ export async function post(
 }
 
 type LiveOptions = {
+    optedOut?: () => Promise<boolean>;
     dest: Destination;
     scope: Actor;
     key: string;
@@ -417,6 +427,7 @@ export function live(o: LiveOptions) {
         if (!text.trim() || text === shown || mode !== "edit") return;
         const wait = limitedUntil - Date.now();
         if (wait > 0) return schedule();
+        if (o.optedOut && (await o.optedOut())) return;
         const showing = text;
         try {
             if (sent && ch.edit) sent = await ch.edit(sent, message(), place, ctx);
@@ -446,9 +457,11 @@ export function live(o: LiveOptions) {
                 const take = pending;
                 pending = "";
                 try {
+                    if (o.optedOut && (await o.optedOut())) return;
                     if (!stream) {
                         stream = await open.stream(place, ctx);
                         await started(stream.sent);
+                        if (o.optedOut && (await o.optedOut())) return;
                     }
                     await stream.append(take);
                     shown += take;
@@ -475,12 +488,15 @@ export function live(o: LiveOptions) {
     async function toEdits() {
         const current = stream;
         stream = undefined;
-        if (current) sent = await current.stop(shown);
+        if (current && !(o.optedOut && (await o.optedOut()))) sent = await current.stop(shown);
     }
     const typing = o.typing && ch.capabilities.typing && ch.typing ? ch : undefined;
     const open = ch.stream ? ch : undefined;
     if (typing?.typing)
-        queue(() => typing.typing?.(place, true, ctx) ?? Promise.resolve(), "Typing failed");
+        queue(async () => {
+            if (o.optedOut && (await o.optedOut())) return;
+            await typing.typing?.(place, true, ctx);
+        }, "Typing failed");
     return {
         event(e: RunEvent) {
             if (e.parent) return;
@@ -511,7 +527,7 @@ export function live(o: LiveOptions) {
                 if (stream) {
                     const current = stream;
                     stream = undefined;
-                    sent = await current.stop(text);
+                    if (!(o.optedOut && (await o.optedOut()))) sent = await current.stop(text);
                 } else await flush();
             }, "Ending a stream failed");
             await chain;

@@ -52,7 +52,7 @@ const messages = await client.threads.messages(id, { limit: 50 });
 
 ### Visibility and pagination
 
-Each thread is a row and each message is its own row, so adding a message writes one row and never rewrites the thread. A private thread belongs to its person; a shared thread belongs to the workspace. The first message fixes the audience: a thread id that already has the other audience, for that person or in the workspace, is refused with `invalid_input`, and two first messages racing on one id can't create both. `threads.messages(id, { before, limit })` pages from a message id backwards and returns the page oldest first.
+Each thread is a row and each message is its own row, so adding a message writes one row and never rewrites the thread. A private thread belongs to its person; a shared thread belongs to the workspace. The first message fixes the audience for that person. A later attempt to change it fails with `invalid_input`. If a teammate creates a shared thread under an existing private thread’s ID, the private thread keeps its owner’s history and takes precedence for that owner. `threads.messages(id, { before, limit })` pages from a message id backwards and returns the page oldest first.
 
 ### The per-thread queue
 
@@ -165,6 +165,6 @@ Memories and threads persist until deleted. The store keeps run records and even
 
 `client.erase()` removes the person's runs and their events, private threads, personal memories, grants and other values. In shared threads it removes their messages, the replies of their runs and their place as a participant, and it deletes the shared memories they wrote. It then goes through every other run in the workspace, a page at a time, and takes out copies of their words: their turns in shared-thread history (in run state and in `prompt` events), text that exactly matches one of their messages, and their name and answer on waits they answered, which become `by: ""` with no value. It throws `conflict` while the person has a run that is running or waiting, and when another run keeps changing while it works; stop the runs or run it again.
 
-The built-in `search_thread`, `search_memories` and `list_memories` tools return attributed rows. Erasure replaces the departing person’s rows with `[erased]` in stored results, prompt history and output reviews, including when the source note was deleted earlier. If the model received a truncated result that included an erased row, the SDK removes that fragment as a whole.
+The built-in `search_thread`, `search_memories` and `list_memories` tools return attributed rows. Erasure replaces the departing person’s rows, including assistant replies identified by their source run, with `[erased]` in stored results, prompt history and output reviews, including when the source note was deleted earlier. If the model received a truncated result that included an erased row, the SDK removes that fragment as a whole.
 
 > **Limit today.** Erasure cannot reliably identify quotes or paraphrases in generated text, arbitrary application tool payloads or workflow journals. Erasure reads every run and event in the workspace, so it gets slower as the workspace grows. Hosts with strict deletion duties should keep `tracePrompts` off.

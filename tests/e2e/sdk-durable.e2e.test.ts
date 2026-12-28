@@ -5,7 +5,15 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { z } from "zod";
 import { it, expect, onTestFinished } from "vitest";
-import { agent, createRuntime, tool, workflow, type Policy, type Durable } from "@agentkit/sdk";
+import {
+    agent,
+    AgentkitError,
+    createRuntime,
+    tool,
+    workflow,
+    type Policy,
+    type Durable,
+} from "@agentkit/sdk";
 import { postgres } from "@agentkit/sdk/postgres";
 import { anthropic } from "@agentkit/sdk/anthropic";
 import { modelServer } from "../support/model-server.ts";
@@ -533,3 +541,73 @@ it("routes 100 concurrent invoice jobs across two workers without mixing custome
         await pool.end();
     }
 }, 120_000);
+
+it("ignores an earlier Temporal activity failing after approval starts a timer", async () => {
+    const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    const schema = "sdk_" + randomUUID().replaceAll("-", "");
+    const store = postgres({ pool, schema });
+    await store.migrate();
+    const driver = temporal({ address: TEST_TEMPORAL_ADDRESS, taskQueue: schema });
+    const scope = { workspace: "office", user: "maya" };
+    const waiting = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    const settled = Promise.withResolvers<void>();
+    let lateFailure = false;
+    const durable: Durable = {
+        ...driver,
+        bind(runtime, dispatch) {
+            driver.bind(runtime, {
+                ...dispatch,
+                async run(job, signal) {
+                    const wake = await dispatch.run(job, signal);
+                    if (job.version === 1) {
+                        waiting.resolve();
+                        await resumed.promise;
+                        throw new AgentkitError("invalid_config", "Lost activity response");
+                    }
+                    if (wake) {
+                        resumed.resolve();
+                        await settled.promise;
+                    }
+                    return wake;
+                },
+                async fail(...args) {
+                    await dispatch.fail(...args);
+                    lateFailure = true;
+                    settled.resolve();
+                },
+            });
+        },
+    };
+    const flow = workflow({
+        name: "report",
+        input: z.string(),
+        async run(ctx, input) {
+            await ctx.approval("send", { show: input });
+            await ctx.sleep("100ms");
+            return ctx.step("send", async () => "sent");
+        },
+    });
+    const sdk = createRuntime({ scope, store, durable, workflows: [flow] });
+    const host = await createWorker(sdk);
+    try {
+        await host.worker.runUntil(async () => {
+            const run = sdk.run(flow, "Weekly report");
+            await waiting.promise;
+            const [approval] = await sdk.waits.list();
+            const answer = await sdk.approve(approval!.id);
+            expect(lateFailure).toBe(true);
+            expect((await run.result).status).toBe("waiting");
+            expect(answer.result).toMatchObject({ status: "done", output: "sent" });
+            expect((await sdk.runs.get(run.id))?.result).toEqual(answer.result);
+        });
+    } finally {
+        resumed.resolve();
+        settled.resolve();
+        await host.close();
+        await sdk.close();
+        await driver.close();
+        await pool.query(`DROP SCHEMA "${schema}" CASCADE`);
+        await pool.end();
+    }
+});

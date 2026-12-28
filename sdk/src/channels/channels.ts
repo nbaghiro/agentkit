@@ -598,7 +598,11 @@ function hookHandler(host: Internals, ch: Channel, options: HandlerOptions) {
                 const id = batch.ids?.[0];
                 if (!id) return;
                 try {
-                    if (!(await store.get(scope, id)))
+                    if (
+                        !(await store.get(scope, id)) &&
+                        (!ch.capabilities.optOut ||
+                            (await store.read(scope, consentKey(name))) !== false)
+                    )
                         await start(
                             host.client(scope, name, undefined, id),
                             scope,
@@ -828,8 +832,7 @@ function webHandler(host: Internals, options: WebHandlerOptions) {
                 return json({ ...part, ...plainWidget(part.name, part.data, host.widgets) });
             }
             if (request.method !== "POST") return json({ error: "Unknown route" }, 404);
-            if (pathname === "/messages") {
-                const name = data.thread === undefined ? randomUUID() : text(data.thread);
+            const resolveThread = async (name: string, create: boolean) => {
                 let thread = "web:" + name;
                 let via: { channel: string; place: Place } | undefined;
                 if (options.threads === "own") {
@@ -840,23 +843,29 @@ function webHandler(host: Internals, options: WebHandlerOptions) {
                     }
                 }
                 if (!via) {
-                    const info = await host.open(scope, thread, "private", {
-                        channel: "web",
-                        place: { thread: name },
-                    });
-                    if (info.channel !== "web")
+                    const info = create
+                        ? await host.open(scope, thread, "private", {
+                              channel: "web",
+                              place: { thread: name },
+                          })
+                        : await host.store.thread(scope, thread);
+                    if (info?.channel !== "web")
                         throw new AgentkitError("invalid_input", "That thread belongs elsewhere");
                 }
+                return { thread, via };
+            };
+            if (pathname === "/messages") {
+                const name = data.thread === undefined ? randomUUID() : text(data.thread);
+                const { thread, via } = await resolveThread(name, true);
                 const run = host
                     .client(scope, "web", via)
                     .run(options.agent, text(data.text), { thread, audience: "private" });
-                const named = via ? thread : name;
                 if (request.headers.get("accept")?.includes("text/event-stream"))
-                    return stream(run, true, named);
+                    return stream(run, true, name);
                 const result = await run.result;
                 return json({
                     run: run.id,
-                    thread: named,
+                    thread: name,
                     result: result.error ? { ...result, error: publicError(result.code) } : result,
                 });
             }
@@ -867,19 +876,19 @@ function webHandler(host: Internals, options: WebHandlerOptions) {
                 const action = text(data.action);
                 const button = declared(host, name, action);
                 if (!button) throw new AgentkitError("invalid_input", "Unknown action");
-                const thread = text(data.thread);
-                const info = await host.store.thread(scope, "web:" + thread);
-                if (info?.channel !== "web")
-                    throw new AgentkitError("invalid_input", "Unknown thread");
+                const nameOnWeb = text(data.thread);
+                const { thread, via } = await resolveThread(nameOnWeb, false);
                 const value = typeof data.value === "string" ? data.value.slice(0, 200) : "";
                 const label = button.label.includes("{") ? action : button.label;
-                const run = client.run(
-                    options.agent,
-                    `Pressed "${label}" on ${name}` + (value ? ` (${value})` : ""),
-                    { thread: "web:" + thread, audience: "private" },
-                );
+                const run = host
+                    .client(scope, "web", via)
+                    .run(
+                        options.agent,
+                        `Pressed "${label}" on ${name}` + (value ? ` (${value})` : ""),
+                        { thread, audience: "private" },
+                    );
                 await host.accepted(run);
-                return json({ run: run.id, thread });
+                return json({ run: run.id, thread: nameOnWeb });
             }
             if (waitId) {
                 // `action` is the field's earlier name, still read for clients built before.

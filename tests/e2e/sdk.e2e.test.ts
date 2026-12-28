@@ -758,6 +758,7 @@ it.each(["search_thread", "search_memories", "list_memories"])(
     "removes a departing teammate's %s results across restart before the next model call",
     async (name) => {
         const secret = "Dock C - after-hours access";
+        const reply = "Dock C - gate code 2948";
         const kept = "Dock B - visitor access";
         const model = await assistantModel([
             {
@@ -774,6 +775,7 @@ it.each(["search_thread", "search_memories", "list_memories"])(
                 check(body) {
                     const history = JSON.stringify(body.messages);
                     expect(history).toContain(secret);
+                    if (name === "search_thread") expect(history).toContain(reply);
                     expect(history).toContain(kept);
                 },
                 reply: {
@@ -807,6 +809,29 @@ it.each(["search_thread", "search_memories", "list_memories"])(
                 authorize: () => true,
                 tracePrompts: true,
             });
+        if (name === "search_thread") {
+            const access = agent({
+                name: "access",
+                instructions: "Help staff",
+                model: await assistantModel([{ prompt: "Get gate code", reply }]),
+            });
+            const runtime = createRuntime({
+                agents: [access],
+                store,
+                authorize: () => true,
+                scope: reviewer,
+            });
+            onTestFinished(() => runtime.close());
+            expect(
+                (
+                    await runtime.run(access, "Get gate code", {
+                        thread: "loading",
+                        audience: "shared",
+                    }).result
+                ).text,
+            ).toBe(reply);
+            await runtime.close();
+        }
         const first = open();
         onTestFinished(() => first.close());
         const author = first.for(reviewer),
@@ -843,6 +868,7 @@ it.each(["search_thread", "search_memories", "list_memories"])(
         ]);
         expect(saved).not.toContain(secret);
         expect(saved).not.toContain("access:1");
+        expect(saved).not.toContain(reply);
         expect(saved).toContain(kept);
         expect((await user.answer(wait!.id, "Contractors")).result?.text).toBe("Meet at Dock B.");
         expect(JSON.stringify(await user.runs.events(run.id))).not.toContain(secret);
@@ -1189,4 +1215,63 @@ it("routes runs by app but shares a person's thread, memory and erasure within o
     } finally {
         await Promise.all([first.close(), second.close()]);
     }
+});
+
+it("requires fresh review when a publishing tool changes connection across restarts", async () => {
+    const store = postgres({ pool, schema });
+    const request = {
+        prompt: "Publish",
+        reply: { name: "publish", id: "draft", input: { text: "Update" } },
+    };
+    const done = { result: { id: "draft", content: "posted" }, reply: "Published" };
+    const open = async (connection: string, steps: Exchange[]) => {
+        const publish = tool({
+            name: "publish",
+            description: "Post the update",
+            effect: "send",
+            connection,
+            input: z.object({ text: z.string() }),
+            async run({ text }, ctx) {
+                await pool.query(`INSERT INTO ${schema}.posts VALUES ($1,$2,$3)`, [
+                    ctx.callId,
+                    ctx.credential,
+                    text,
+                ]);
+                return "posted";
+            },
+        });
+        const writer = agent({
+            name: "writer",
+            model: await assistantModel(steps),
+            instructions: "Publish updates",
+            tools: [publish],
+        });
+        const runtime = createRuntime({
+            scope: requester,
+            store,
+            agents: [writer],
+            credentials: async (id) => id,
+        });
+        onTestFinished(() => runtime.close());
+        return runtime;
+    };
+    const internal = await open("internal", [request]);
+    const [original] = (await internal.run("writer", "Publish").result).waits;
+    await internal.close();
+    const customer = await open("customer", [done, request, done]);
+    const changed = await customer.approve(original!.id, { remember: true });
+    expect(changed.result?.waits[0]).toMatchObject({ kind: "approval", connection: "customer" });
+    expect(await customer.grants.list()).toEqual([]);
+    await customer.approve(changed.result!.waits[0]!.id, { remember: true });
+    expect((await customer.run("writer", "Publish").result).text).toBe("Published");
+    await customer.close();
+    const external = await open("external", [request]);
+    expect((await external.run("writer", "Publish").result).waits[0]).toMatchObject({
+        kind: "approval",
+        connection: "external",
+    });
+    expect((await pool.query(`SELECT actor FROM ${schema}.posts`)).rows).toEqual([
+        { actor: "customer" },
+        { actor: "customer" },
+    ]);
 });

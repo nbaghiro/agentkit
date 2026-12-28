@@ -165,7 +165,11 @@ export function createChatSession(initial: ChatOptions): ChatSession {
         const following =
             controller && run
                 ? guarded(controller, async () => {
-                      dispatch({ type: "following", run });
+                      dispatch({
+                          type: "following",
+                          run,
+                          ...(widget?.waitSeq !== undefined ? { after: widget.waitSeq } : {}),
+                      });
                       const query = new URLSearchParams({ run, after: String(state.seq) });
                       const response = await fetcher(`${base()}/events?${query.toString()}`, {
                           headers: { ...headers(), accept: "text/event-stream" },

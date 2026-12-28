@@ -4,12 +4,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, onTestFinished, expect, it 
 import { z } from "zod";
 import {
     agent,
+    card,
+    widget,
     createRuntime,
     tool,
     type Agent,
     type Runtime,
     type RuntimeConfig,
 } from "@agentkit/sdk";
+import { createChatSession } from "@agentkit/sdk/react";
 import { channel, handler, linq, optedOut, slack, web } from "@agentkit/sdk/channels";
 import { postgres } from "@agentkit/sdk/postgres";
 import { anthropic } from "@agentkit/sdk/anthropic";
@@ -391,4 +394,129 @@ it("keeps a durable run's Slack approval across a restart and finishes it on Tem
                 .toContain("Approved.");
         },
     );
+});
+
+it("checks consent again when STOP arrives while a reply is awaiting beforeSend", async () => {
+    paged.length = 0;
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const { runtime } = await boot(
+        [
+            { prompt: "status", reply: "Private update" },
+            { prompt: "check again", reply: "Fresh update" },
+        ],
+        {
+            async beforeSend() {
+                ready.resolve();
+                await resume.promise;
+                return "send" as const;
+            },
+        },
+    );
+    try {
+        await page("status");
+        await ready.promise;
+        await page("halt");
+        expect(await optedOut(runtime, maya, "pager")).toBe(true);
+    } finally {
+        resume.resolve();
+    }
+    await expect
+        .poll(
+            async () =>
+                (await pool.query<{ dead: boolean }>(`SELECT dead FROM "${schema}".sdk_outbox`))
+                    .rows,
+        )
+        .toEqual([{ dead: true }]);
+    expect(paged.map((m) => m.notice)).toEqual([true]);
+    await page("resume");
+    await page("check again");
+    await expect
+        .poll(() => paged.filter((m) => !m.notice).map((m) => m.text))
+        .toEqual(["Fresh update"]);
+});
+
+it("settles an older approval on the page when the event stream connects before the answer", async () => {
+    const { runtime } = await boot([
+        {
+            prompt: "Post update",
+            reply: { name: "post_update", id: "draft", input: { body: "Shipped" } },
+        },
+        { prompt: "Is the office open?", reply: "Yes." },
+        { result: { id: "draft", content: { posted: "Shipped" } }, reply: "Update posted." },
+    ]);
+    const session = createChatSession({
+        url: app.url + "/web",
+        headers: { "x-user": "maya" },
+        async fetch(url, init) {
+            if (typeof url === "string" && url.includes("/waits/"))
+                await new Promise((resolve) => setTimeout(resolve, 100));
+            return fetch(url, init);
+        },
+    });
+    await session.send("Post update");
+    const [wait] = await runtime.for(maya).waits.list();
+    await session.send("Is the office open?");
+    await session.answer(wait!.id, "approve");
+    expect(session.getState().status).toBe("idle");
+    expect(session.getState().items).toContainEqual(
+        expect.objectContaining({ text: "Update posted." }),
+    );
+    expect(await runtime.for(maya).waits.list()).toEqual([]);
+});
+
+it("keeps order buttons in the SMS conversation being continued on the web", async () => {
+    const model = "claude-sonnet-5-5";
+    const api = await modelServer("anthropic", model, [
+        { prompt: "Order status", reply: "In transit" },
+        { prompt: "Show order", reply: { id: "lookup", name: "lookup", input: {} } },
+        { result: { id: "lookup", content: { id: "42" } }, reply: "Found." },
+        { prompt: "on order (42)", reply: "Arriving Tuesday." },
+    ]);
+    onTestFinished(api.close);
+    const order = widget({
+        name: "order",
+        data: z.object({ id: z.string() }),
+        text: "Order {id}",
+        layout: card({ title: "Order {id}", buttons: [{ label: "Details", action: "details" }] }),
+    });
+    const lookup = tool({
+        name: "lookup",
+        description: "Read order",
+        effect: "read",
+        show: order,
+        input: z.object({}),
+        async run() {
+            return { id: "42" };
+        },
+    });
+    const helper = agent({
+        name: "shop",
+        instructions: "Look up orders",
+        tools: [lookup],
+        model: anthropic(model, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+    });
+    const runtime = createRuntime({ agents: [helper], channels: channels(), store });
+    runtimes.push(runtime);
+    mount(runtime, helper);
+    await linqFake.inbound(MAYA_PHONE, "Order status");
+    await expect.poll(texts).toEqual(["In transit"]);
+    const thread = "linq:" + linqFake.chatFor(MAYA_PHONE).id;
+    const session = createChatSession({
+        url: app.url + "/web-own",
+        thread,
+        headers: { "x-user": "maya" },
+    });
+    await session.send("Show order");
+    expect(session.getState().items).toContainEqual(expect.objectContaining({ name: "order" }));
+    expect(
+        (await webPost("/web/actions", { thread, widget: "order", action: "details" })).status,
+    ).toBe(400);
+    await session.press("order", "details", "42");
+    expect(session.getState().status).toBe("idle");
+    expect((await runtime.for(maya).threads.messages(thread)).at(-1)?.text).toBe(
+        "Arriving Tuesday.",
+    );
+    await expect.poll(pending).toEqual([]);
+    expect(texts()).toEqual(["In transit"]);
 });

@@ -16,6 +16,7 @@ import {
     pageSize,
     settled,
     statusOf,
+    totals,
     type Memory,
     type Notice,
     type WaitRow,
@@ -590,6 +591,7 @@ export function postgres({
             return rows.map(runRow);
         },
         async save(r, events = [], deliver) {
+            const spent = totals(r);
             const record = jsonText({ ...r, version: r.version + 1 }, "Run record");
             const added = events.map((e) => jsonText(e, "Run event"));
             const meta = JSON.stringify({
@@ -604,8 +606,8 @@ export function postgres({
                 r.scope.user,
                 statusOf(r),
                 r.result ? jsonText(r.result, "Run result") : null,
-                JSON.stringify(r.state.usage),
-                r.state.cost,
+                JSON.stringify(spent.usage),
+                spent.cost,
                 meta,
                 record,
             ];
@@ -935,10 +937,11 @@ export function postgres({
                 ]);
                 const existing = await c.query<{ audience: string }>(
                     `SELECT audience FROM ${t.threads}
-                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')`,
+                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')
+                    ORDER BY (owner=$3) DESC LIMIT 1`,
                     [scope.workspace, id, scope.user],
                 );
-                if (existing.rows.some((row) => row.audience !== audience))
+                if (existing.rows[0] && existing.rows[0].audience !== audience)
                     throw new AgentkitError("invalid_input", "Thread audience is fixed");
                 const { rows } = await c.query<ThreadColumns>(
                     `INSERT INTO ${t.threads} AS t (workspace,owner,id,audience,participants,channel,place)
@@ -970,16 +973,16 @@ export function postgres({
             const kind = handoff ? (handoff.person ? "person" : "agent") : null;
             await ready();
             return transaction(async (c) => {
-                // Serialises first messages to one thread id, so it never gets both audiences.
                 await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
                     JSON.stringify([schema, "thread", scope.workspace, id]),
                 ]);
                 const existing = await c.query<{ audience: string }>(
                     `SELECT audience FROM ${t.threads}
-                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')`,
+                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')
+                    ORDER BY (owner=$3) DESC LIMIT 1`,
                     [scope.workspace, id, scope.user],
                 );
-                if (existing.rows.some((row) => row.audience !== audience))
+                if (existing.rows[0] && existing.rows[0].audience !== audience)
                     throw new AgentkitError("invalid_input", "Thread audience is fixed");
                 await c.query(
                     `INSERT INTO ${t.threads} AS t (workspace,owner,id,audience,participants,holder,handed_off)

@@ -106,6 +106,7 @@ import {
     newWaitId,
     sameScope,
     rowOf,
+    totals,
     settled as untilSettled,
     type Store,
     type Result,
@@ -954,6 +955,11 @@ export function createRuntime(
                 "invalid_config",
                 "Durable execution requires an explicit shared store",
             );
+        // A checkpoint advances the record version. Only a new dispatch supersedes a job.
+        const currentJob = (r: RunRecord, job: Job) =>
+            belongs(shared, r) &&
+            job.version >= (r.queued?.version ?? 1) &&
+            job.version <= r.version;
         const run = async (job: Job, signal: AbortSignal) => {
             const actor = actorOf(job.scope);
             const wake = await shared.store.serial(
@@ -961,7 +967,7 @@ export function createRuntime(
                 "job:" + job.id,
                 async (held) => {
                     const r = await shared.store.get(actor, job.id);
-                    if (!r || !belongs(shared, r) || r.version < job.version) return;
+                    if (!r || !currentJob(r, job)) return;
                     if (r.result) {
                         const [wait] = r.result.waits;
                         if (wait) await durable.expire(actor, wait);
@@ -981,7 +987,7 @@ export function createRuntime(
                 const actor = actorOf(job.scope);
                 await shared.store.serial(actor.workspace, "job:" + job.id, async () => {
                     const r = await shared.store.get(actor, job.id);
-                    if (r && belongs(shared, r) && !r.result && r.version >= job.version)
+                    if (r && !r.result && currentJob(r, job))
                         await terminate(shared, r, isCode(code) ? code : "internal", message);
                 });
                 await deliverPending(shared, job.id);
@@ -1043,10 +1049,7 @@ export function createRuntime(
                         const last = current.last && (await shared.store.get(actor, current.last));
                         if (previous) {
                             if (!last || last.created < previous.created) await remember();
-                            wake = await run(
-                                { id, scope: actor, version: previous.version },
-                                signal,
-                            );
+                            wake = await run({ id, scope: actor, version: 1 }, signal);
                         } else {
                             if (current.paused) return;
                             // Temporal skips a fire while the last run's workflow is going; this also
@@ -1239,7 +1242,7 @@ async function terminate(
     message: string,
     status: "failed" | "stopped" = "failed",
 ) {
-    const base = { text: "", usage: r.state.usage, cost: r.state.cost, waits: [] };
+    const base = { text: "", ...totals(r), waits: [] };
     const result: Result =
         status === "failed"
             ? { ...base, status, code: code ?? "internal", error: message }
@@ -1450,6 +1453,7 @@ function summary(r: RunRow): RunSummary {
         ...(r.result === undefined ? {} : { result: r.result }),
     });
 }
+const threadChanged = new Error("Thread owner changed during authorization");
 // One run at a time per thread. A run stopped while it waits for its turn ends as stopped.
 async function enqueue(
     shared: Shared,
@@ -1459,10 +1463,9 @@ async function enqueue(
 ): Promise<Result> {
     if (!r.thread) return fn(signal);
     if (!r.audience && shared.config.authorize) {
-        const existing = await shared.store.thread(
-            { workspace: r.scope.workspace, user: "" },
-            r.thread,
-        );
+        const existing =
+            (await shared.store.thread(r.scope, r.thread)) ??
+            (await shared.store.thread({ workspace: r.scope.workspace, user: "" }, r.thread));
         if (existing) r.audience = existing.audience;
     }
     let started = false;
@@ -1477,9 +1480,10 @@ async function enqueue(
             { signal },
         );
     } catch (error) {
+        if (error === threadChanged) return enqueue(shared, r, signal, fn);
         if (started || !signal.aborted) throw error;
         if (r.version) await terminate(shared, r, undefined, "", "stopped");
-        return { status: "stopped", text: "", usage: r.state.usage, cost: r.state.cost, waits: [] };
+        return { status: "stopped", text: "", ...totals(r), waits: [] };
     }
 }
 // Shows a top-level run on its thread's channel as it goes, where the channel can.
@@ -1491,6 +1495,7 @@ async function presence(shared: Shared, r: RunRecord, signal: AbortSignal) {
         return undefined;
     return showLive({
         dest: { channel: ch, place: home.place },
+        ...(ch.capabilities.optOut ? { optedOut: () => optedOut(shared, r.scope, ch) } : {}),
         scope: r.scope,
         key: r.id,
         thread: r.thread,
@@ -1679,16 +1684,32 @@ async function dispatchRun(
         await save(shared.store, r);
     }
     accepted();
-    const submit = driver.submit(await jobFor(shared, r, version ?? r.version), signal);
+    const job = await jobFor(shared, r, version ?? r.version);
+    const submit = driver.submit(job, signal);
     const done = new AbortController();
     const finish = () => done.abort();
     submit.then(finish, finish);
-    for await (const event of tail(shared.store, r.scope, r.id, r.seq, done.signal)) publish(event);
+    // The next segment can start before this submit returns.
+    let waiting: Result | undefined;
+    const spent = totals(r);
+    for await (const event of tail(shared.store, r.scope, r.id, r.seq, done.signal)) {
+        publish(event);
+        if (event.type === "step") {
+            spent.usage = addUsage(spent.usage, event.usage);
+            spent.cost += event.cost;
+        }
+        if (!event.parent && event.type === "wait" && event.wait.status === "open") {
+            waiting = { status: "waiting", text: "", ...spent, waits: [event.wait] };
+            break;
+        }
+    }
     await submit;
+    if (waiting) return waiting;
     if (signal.aborted) {
         await shared.store.serial(r.scope.workspace, "job:" + r.id, async () => {
             const latest = await shared.store.get(r.scope, r.id);
-            if (latest && !latest.result) await executeRun(shared, latest, signal, publish);
+            if (latest && !latest.result && latest.queued?.version === job.version)
+                await executeRun(shared, latest, signal, publish);
         });
     }
     const result = (await shared.store.get(r.scope, r.id))?.result;
@@ -1838,8 +1859,7 @@ function start(
                   code: error instanceof AgentkitError ? error.code : ("internal" as const),
                   error: "Unable to complete run. Check stored status before retrying.",
                   text: "",
-                  usage: record.state.usage,
-                  cost: record.state.cost,
+                  ...totals(record),
                   waits: [],
               };
               return controller.signal.aborted
@@ -2810,6 +2830,7 @@ async function callModel(
     let attempt = 0;
     for (;;) {
         const provider = must(providers[r.state.model], "model");
+        r.modelId = provider.id;
         const enforced = provider.capabilities?.output === true;
         const effort = a.effort && roundEffort(provider.capabilities?.effort ?? EFFORTS, a.effort);
         const began = Date.now();
@@ -2915,6 +2936,7 @@ async function callModel(
                 willRetry: true,
             });
             r.state.model++;
+            r.modelId = fallback.id;
         }
         emit({
             type: "step",
@@ -3091,8 +3113,7 @@ async function drive(
             status,
             {
                 text,
-                usage: r.state.usage,
-                cost: r.state.cost,
+                ...totals(r),
                 waits: r.waits.filter((w) => w.status === "open"),
             },
             failure,
@@ -3290,7 +3311,10 @@ async function drive(
             }
             if (!allowed) return result("stopped");
         }
+        const locked = threadOwner(r).user;
         await data.checkThread(r);
+        // A shared thread may have appeared during authorization. Rejoin under its lock.
+        if (!r.parent && locked !== threadOwner(r).user) throw threadChanged;
         if (settled) {
             const index = r.waits.findIndex((w) => w.id === settled?.id);
             if (index >= 0) r.waits[index] = settled;
@@ -3442,6 +3466,17 @@ async function drive(
                 code ? { code, message: finishText(code) } : undefined,
             );
         }
+        const providers = models(shared, a);
+        const active =
+            r.modelId && providers[r.state.model]?.id !== r.modelId
+                ? providers.findIndex((p) => p.id === r.modelId)
+                : r.state.model;
+        if (!providers[active])
+            throw new AgentkitError(
+                "replay_mismatch",
+                "The active model changed while the run was paused",
+            );
+        r.state.model = active;
         let input: EngineInput =
             settled?.status === "cancelled"
                 ? { type: "stop" }
@@ -3631,6 +3666,7 @@ async function drive(
                 r.handoff,
             );
     } catch (error) {
+        if (error === threadChanged) throw error;
         const reason: unknown = stop.reason;
         // A durable segment that lost its lock leaves the run to the job that has it now.
         if (stop.aborted && shared.config.durable && reason instanceof AgentkitError) throw reason;

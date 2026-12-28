@@ -26,6 +26,7 @@ export interface ChatStatusLine {
 }
 
 export interface ChatWidget {
+    waitSeq?: number;
     type: "widget";
     /** The widget's own id, or one made from its run and position. */
     id: string;
@@ -71,7 +72,7 @@ export type ChatAction =
     | { type: "send"; id: string; text: string }
     | { type: "thread"; thread: string }
     | { type: "event"; event: ChatEvent }
-    | { type: "following"; run: string }
+    | { type: "following"; run: string; after?: number }
     | { type: "answering"; id: string }
     | { type: "answered"; id: string }
     | { type: "answer-failed"; id: string; message: string }
@@ -175,6 +176,7 @@ function onEvent(state: ChatState, event: ChatEvent): ChatState {
                 id: event.id ?? `${run}:widget:${event.seq}`,
                 run,
                 name: event.name,
+                ...(event.waiting ? { waitSeq: event.seq } : {}),
                 data: event.data,
                 text: event.text,
                 ...(event.card ? { card: event.card } : {}),
@@ -283,7 +285,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
             return {
                 ...state,
                 run: action.run,
-                seq: state.run === action.run ? state.seq : 0,
+                seq: state.run === action.run ? state.seq : (action.after ?? 0),
                 status: "streaming",
                 error: undefined,
             };

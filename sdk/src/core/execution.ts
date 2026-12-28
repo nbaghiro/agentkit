@@ -442,6 +442,7 @@ export async function processCall(
                     kind,
                     ...(approvers ? { approvers } : {}),
                     ...(review ? { review } : {}),
+                    ...(t?.connection ? { connection: t.connection } : {}),
                 });
                 break;
             case "question":
@@ -626,10 +627,12 @@ export async function processCall(
     }
     if (t === askUser) return pause("question", input);
     const approved =
-        settled?.status === "approved" &&
+        settled?.kind === "approval" &&
+        settled.status === "approved" &&
         settled.effect === effect &&
         settled.tool === name &&
         settled.approvers === approvers &&
+        settled.connection === t.connection &&
         settled.answer?.value === undefined &&
         isDeepStrictEqual(toJson(input, `Input of tool "${name}"`), settled.input);
     const grantable =
@@ -644,8 +647,12 @@ export async function processCall(
     const { permission } = resources(shared.store, scope, undefined, shared.config.app);
     const grantExpiry = duration(policy.grantsExpire ?? "30d", Infinity, "policy.grantsExpire");
     if (approved && settled.remember && grantable)
-        await permission(r, name, effect, input, grantExpiry);
-    if (requiresReview && !approved && !(grantable && (await permission(r, name, effect, input)))) {
+        await permission(r, name, effect, input, t.connection, grantExpiry);
+    if (
+        requiresReview &&
+        !approved &&
+        !(grantable && (await permission(r, name, effect, input, t.connection)))
+    ) {
         emit({ type: "check", stage: "beforeTool", name, decision: "ask" });
         return pause("approval", input, approvers);
     }
