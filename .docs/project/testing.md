@@ -17,10 +17,16 @@ Unit tests mirror the SDK source tree under [tests/unit](../../tests/unit). Only
 | End to end     | `tests/e2e/sdk.e2e.test.ts` (the official Anthropic client against a local scripted HTTP stream, real Postgres), `sdk-durable.e2e.test.ts` (real Temporal and Postgres: a killed worker, safe retry with the same key, expiry, cancellation, schedules and history replay)                                                                                                                               | `pnpm test:sdk` in CI                                             |
 | Playground     | `tests/e2e/sdk-playground.e2e.test.ts`: Playwright and Chromium against the demo, approval and decline, trace inspection and speaker isolation                                                                                                                                                                                                                                                           | `pnpm test:sdk` in CI                                             |
 | Package        | `pnpm pack:sdk` builds and packs the SDK, installs it offline into an empty project, type-checks and runs `tests/sdk-consumer`, and checks the type cases the API must reject                                                                                                                                                                                                                            | In CI, on Node 24 and on the CI job's Node                        |
-| Live models    | `tests/e2e/quality.e2e.test.ts`: one real tool-using run per provider, only with `AGENTKIT_LIVE=1` and the provider's key                                                                                                                                                                                                                                                                                | `pnpm models:live` manually or weekly by opt-in                   |
+| Live models    | `tests/e2e/quality.e2e.test.ts`: two synthetic tasks per enabled provider, only with `AGENTKIT_LIVE=1` and the provider's key                                                                                                                                                                                                                                                                            | `pnpm models:live` manually or weekly by opt-in                   |
 | Repo           | Lint, format and typecheck (`pnpm check`), plus `tests/repo` checks such as the lint policy and SDK types                                                                                                                                                                                                                                                                                                | In CI                                                             |
 
 Unit and end-to-end projects each create a fresh PostgreSQL database per invocation and drop it at teardown. The worker inherits the end-to-end database URL. The harness uses only the local Compose stack. Application databases and migrations belong to their host projects.
+
+## Business scenarios
+
+- [Customer operations](../../tests/e2e/sdk.e2e.test.ts) uses a [local HTTP service](../../tests/support/business-server.ts) with PostgreSQL tables. A finance agent checks a replacement manager after restart, races duplicate approvals and retries a refund after the service commits but returns 503. Assertions cover the actor, retry key, usage and single payment. A booking workflow handles a slot taken during approval, asks for another time and sends one reviewed email to the workspace's CRM contact.
+- [Channel handoff](../../tests/e2e/sdk-channels.e2e.test.ts) follows an SMS thread through the web client and exercises a queued message, human ownership, widget presses and explicit host resumption.
+- [Concurrent requests](../../tests/support/model-server.ts) can use an ordered exchange list when call IDs are unique. For independently advancing chats, pass `{ conversations: [{ matches, steps }, ...] }`. Exactly one predicate must match each request. Calls are tracked within that conversation, including when another conversation reuses the same ID. `forbid` checks decoded values including JSON embedded inside tool results.
 
 ## Reliability and load
 
@@ -38,9 +44,9 @@ The regression limits are 12 seconds per p95, over 10 completed runs per second,
 
 ## Opt-in live checks
 
-[Order evaluation](../../tests/e2e/quality.e2e.test.ts) checks that a support assistant reads exactly the corrected order once and returns its exact status and day. Normal CI uses a local HTTP model server with a correct answer and four intentionally bad responses to test the scoring. Live runs vary the order number and facts. This checks one narrow task and cannot establish general model quality.
+[Order evaluation](../../tests/e2e/quality.e2e.test.ts) checks that a support assistant reads exactly the corrected order once and returns its exact status and day. Normal CI uses a local HTTP model server with a correct answer and four intentionally bad responses to test the scoring. A second task checks a proposed cancellation for the corrected order, declines it and checks that the assistant reports the order as kept without another attempt. Live runs vary the order number and facts. These narrow tasks cannot establish general model quality.
 
-With PostgreSQL running, set only the keys you want to test and run `pnpm models:live`. For local Ollama, set `AGENTKIT_LIVE_OLLAMA_MODEL` to an installed model. Missing providers skip. Each enabled provider gets one synthetic task, a four-step limit and a $0.05 SDK limit. A call can exceed the limit before usage is reported. Apply a billing cap at the provider.
+With PostgreSQL running, set only the keys you want to test and run `pnpm models:live`. For local Ollama, set `AGENTKIT_LIVE_OLLAMA_MODEL` to an installed model. Missing providers skip. Each enabled provider gets two synthetic tasks with a four-step limit and a $0.05 SDK limit per task. A call can exceed the limit before usage is reported. Apply a billing cap at the provider.
 
 The [live workflow](../../.github/workflows/live.yml) uses test keys in the `live-models` environment on main. Protect that environment before enabling it. Run manually with explicit cost approval or set the repository variable `AGENTKIT_SCHEDULE_LIVE=true` to opt into weekly calls. The workflow requires at least one key. Pull requests never receive these credentials.
 
@@ -93,7 +99,7 @@ Follow [order 42](../../tests/e2e/sdk.e2e.test.ts) through both the in-process r
 
 ### Local provider API
 
-[model-server.ts](../../tests/support/model-server.ts) uses Node HTTP and assertions. Each endpoint has a loopback port, synthetic credentials, ordered exchanges and a request history. Give independent conversations separate endpoints when they can overlap. Workers receive their own endpoint configuration. Keep business logic and tool definitions beside the test.
+[model-server.ts](../../tests/support/model-server.ts) uses Node HTTP and assertions. Each endpoint has a loopback port, synthetic credentials, ordered exchanges and a request history. Use a separate conversation predicate for each overlapping chat on the same endpoint. Workers receive their own endpoint configuration. Keep business logic and tool definitions beside the test.
 
 ```ts
 const api = await modelServer("anthropic", "claude-sonnet-5-5", [
@@ -154,7 +160,7 @@ The packed PostgreSQL case runs in `pnpm verify` and the CI end-to-end job. It c
 ### Remaining coverage
 
 - The focused Slack, Linq, and playground suites retain scripted models where they isolate channel behavior. The cross-channel and React approval cases use the HTTP endpoint.
-- Inventory, shipment corrections and common transport failures cover every adapter. Other business flows run on selected adapters. Full driver parity, every provider fault on every adapter, real calendar booking, a provider-side payment sandbox and replay of previous release histories remain additional work.
+- Inventory, shipment corrections and common transport failures cover every adapter. Other business flows run on selected adapters. Full driver parity, every provider fault on every adapter, live calendar and payment sandboxes and replay of previous release histories remain additional work.
 - The simulator checks orchestration and wire compatibility. It cannot measure a real model's choice of tool, factual accuracy or consistency. Live probes require explicit opt-in, synthetic inputs and a spending limit. Keep any evaluation of model quality separate from deterministic CI.
 
 ## Scope contract
@@ -166,6 +172,6 @@ The packed PostgreSQL case runs in `pnpm verify` and the CI end-to-end job. It c
 ## Suite conventions
 
 - The store contract checks isolation on both stores, including access with a valid record ID from another scope.
-- Coverage gate on `@agentkit/sdk` at 90% of lines (`pnpm test:sdk`).
+- `pnpm test:sdk` runs each suite once. The E2E suite alone must cover 73% of SDK lines and 63% of branches. Vitest merges the two reports and enforces 92% of lines and 85% of branches overall. Raise the floors with new product flows toward 85% of lines and 75% of branches from E2E and 95% of lines overall.
 - Prefer fake timers and Temporal's time skipping to sleeping on real time. A few tests still wait briefly on real time for asynchronous work.
 - CI runs on pushes to `main` and on pull requests.

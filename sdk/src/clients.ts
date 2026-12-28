@@ -163,6 +163,7 @@ export interface UserClient {
     runs: Runs<RunSummary> & { recover(id: string): Promise<Result> };
     schedules: Schedules;
     threads: Threads & {
+        resume(id: string): Promise<boolean>;
         add(
             id: string,
             message: { text: string; audience?: Audience; id?: string },

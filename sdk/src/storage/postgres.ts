@@ -912,6 +912,13 @@ export function postgres({
                 ],
             );
         },
+        async resumeThread(owner, id, team) {
+            const result = await query(
+                `UPDATE ${t.threads} SET handed_off=NULL WHERE workspace=$1 AND owner=$2 AND id=$3 AND handed_off=$4 RETURNING id`,
+                [owner.workspace, owner.user, id, team],
+            );
+            return result.rows.length === 1;
+        },
         async thread(owner, id) {
             const { rows } = await query<ThreadColumns>(
                 `SELECT ${THREAD_COLUMNS} FROM ${t.threads}

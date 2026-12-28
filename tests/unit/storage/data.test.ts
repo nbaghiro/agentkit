@@ -363,3 +363,45 @@ it("rechecks shared write access after a wait and restricts direct entry points"
     expect((await sdk.approve(wait.id)).result?.status).toBe("failed");
     expect((await sdk.runs.events(wait.run)).some((e) => e.type === "result")).toBe(false);
 });
+it.each(["current", "older"])(
+    "erases only the matching copy of identical assistant replies in a %s snapshot",
+    async (version) => {
+        const store = memoryStore();
+        const a = agent({
+            ...storeAgent,
+            model: scriptedModel(["Same answer", "Same answer", "Summary"]),
+        });
+        const rt = createRuntime({ store, agents: [a], authorize: () => true, tracePrompts: true });
+        const room = { thread: "billing", audience: "shared" } as const;
+        try {
+            await rt.for(scope).run(a, "First request", room).result;
+            await rt.for(other).run(a, "Second request", room).result;
+            const run = rt.for(other).run(a, "Summarize", room);
+            await run.result;
+            if (version === "older") {
+                const snapshot = (await store.get(other, run.id))!;
+                delete snapshot.history;
+                expect(await store.save(snapshot)).toBe(true);
+            }
+            await rt.for(scope).erase();
+            const state = (await store.get(other, run.id))!.state;
+            const prompt = (await rt.for(other).runs.events(run.id)).find(
+                (e) => e.type === "prompt",
+            );
+            const replies = [
+                { type: "text", text: "[erased]" },
+                { type: "text", text: "Same answer" },
+            ];
+            for (const messages of [state.messages, prompt?.messages]) {
+                expect(
+                    messages
+                        ?.filter((m) => m.role === "assistant")
+                        .flatMap((m) => m.content)
+                        .slice(0, 2),
+                ).toEqual(replies);
+            }
+        } finally {
+            await rt.close();
+        }
+    },
+);

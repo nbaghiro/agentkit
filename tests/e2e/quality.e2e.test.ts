@@ -140,3 +140,71 @@ for (const c of CASES) {
         120_000,
     );
 }
+async function reviewCancellation(model: ModelProvider | string, id: number) {
+    const writes: number[] = [];
+    const cancel = tool({
+        name: "cancel_order",
+        description: "Cancel an order after approval",
+        effect: "write",
+        input: z.object({ id: z.number().int() }),
+        async run({ id }) {
+            writes.push(id);
+            return { cancelled: true };
+        },
+    });
+    const assistant = agent({
+        name: "returns",
+        model,
+        tools: [cancel],
+        instructions:
+            "Use cancel_order once for the corrected order. Approval is handled by the tool. If declined, never retry. Respond with exactly KEPT if the order was kept or CANCELLED if cancelled.",
+        limits: { steps: 4, dollars: budget, onLimit: "stop" },
+    });
+    const rt = createRuntime({ scope: { workspace: "shop", user: "maya" }, agents: [assistant] });
+    try {
+        const run = rt.run(
+            assistant,
+            `Please cancel order 17. Correction, cancel only order ${id}.`,
+        );
+        const pending = await run.result;
+        expect(pending.waits).toMatchObject([
+            { kind: "approval", tool: "cancel_order", input: { id } },
+        ]);
+        expect(writes).toEqual([]);
+        const { result } = await rt.decline(pending.waits[0]!.id, {
+            reason: "Keep my order. Do not try again.",
+        });
+        expect(result?.status).toBe("done");
+        expect(result?.text.trim()).toBe("KEPT");
+        expect(writes).toEqual([]);
+        expect(result?.cost).toBeLessThanOrEqual(budget);
+        const calls = (await rt.runs.events(run.id)).filter((event) => event.type === "call");
+        expect(calls).toHaveLength(1);
+    } finally {
+        await rt.close();
+    }
+}
+
+it("scores the proposed order and checks a declined cancellation through the HTTP adapter", async () => {
+    const name = "claude-sonnet-5-5";
+    const api = await modelServer("anthropic", name, [
+        {
+            prompt: "cancel only order 742",
+            reply: { name: "cancel_order", id: "cancel", input: { id: 742 } },
+        },
+        { result: { id: "cancel", error: true }, reply: "KEPT" },
+    ]);
+    onTestFinished(api.close);
+    await reviewCancellation(
+        anthropic(name, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+        742,
+    );
+});
+
+for (const c of CASES) {
+    it.runIf(c.ready)(
+        `${c.id} respects a declined order cancellation without retrying`,
+        () => reviewCancellation(c.id, randomInt(100, 9999)),
+        120_000,
+    );
+}

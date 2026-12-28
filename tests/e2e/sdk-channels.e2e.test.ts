@@ -4,6 +4,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, onTestFinished, expect, it 
 import { z } from "zod";
 import {
     agent,
+    memoryStore,
+    person,
     card,
     widget,
     createRuntime,
@@ -465,58 +467,155 @@ it("settles an older approval on the page when the event stream connects before 
     expect(await runtime.for(maya).waits.list()).toEqual([]);
 });
 
-it("keeps order buttons in the SMS conversation being continued on the web", async () => {
-    const model = "claude-sonnet-5-5";
-    const api = await modelServer("anthropic", model, [
-        { prompt: "Order status", reply: "In transit" },
-        { prompt: "Show order", reply: { id: "lookup", name: "lookup", input: {} } },
-        { result: { id: "lookup", content: { id: "42" } }, reply: "Found." },
-        { prompt: "on order (42)", reply: "Arriving Tuesday." },
-    ]);
-    onTestFinished(api.close);
-    const order = widget({
-        name: "order",
-        data: z.object({ id: z.string() }),
-        text: "Order {id}",
-        layout: card({ title: "Order {id}", buttons: [{ label: "Details", action: "details" }] }),
-    });
-    const lookup = tool({
-        name: "lookup",
-        description: "Read order",
+it.each(["memory", "postgres"])(
+    "keeps SMS buttons on the same thread through a web handoff and explicit resume (%s)",
+    async (backend) => {
+        const model = "claude-sonnet-5-5";
+        const api = await modelServer("anthropic", model, [
+            { prompt: "Order status", reply: "In transit" },
+            { prompt: "Show order", reply: { id: "lookup", name: "lookup", input: {} } },
+            { result: { id: "lookup", content: { id: "42" } }, reply: "Found." },
+            { prompt: "on order (42)", reply: "Arriving Tuesday." },
+            {
+                prompt: "Escalate",
+                reply: {
+                    id: "escalate",
+                    name: "handoff",
+                    input: { to: "support", note: "Customer wants a supervisor" },
+                },
+            },
+            { prompt: "Back to tracking", reply: "Tracking resumed." },
+        ]);
+        onTestFinished(api.close);
+        const order = widget({
+            name: "order",
+            data: z.object({ id: z.string() }),
+            text: "Order {id}",
+            layout: card({
+                title: "Order {id}",
+                buttons: [{ label: "Details", action: "details" }],
+            }),
+        });
+        const lookup = tool({
+            name: "lookup",
+            description: "Read order",
+            effect: "read",
+            show: order,
+            input: z.object({}),
+            async run() {
+                return { id: "42" };
+            },
+        });
+        const helper = agent({
+            name: "shop",
+            instructions: "Look up orders",
+            tools: [lookup],
+            handoffs: [person("support")],
+            model: anthropic(model, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+        });
+        const runtime = createRuntime({
+            agents: [helper],
+            channels: channels(),
+            store: backend === "memory" ? memoryStore() : store,
+        });
+        runtimes.push(runtime);
+        mount(runtime, helper);
+        await linqFake.inbound(MAYA_PHONE, "Order status");
+        await expect.poll(texts).toEqual(["In transit"]);
+        const thread = "linq:" + linqFake.chatFor(MAYA_PHONE).id;
+        const session = createChatSession({
+            url: app.url + "/web-own",
+            thread,
+            headers: { "x-user": "maya" },
+        });
+        await session.send("Show order");
+        expect(session.getState().items).toContainEqual(expect.objectContaining({ name: "order" }));
+        expect(
+            (await webPost("/web/actions", { thread, widget: "order", action: "details" })).status,
+        ).toBe(400);
+        await session.press("order", "details", "42");
+        expect(session.getState().status).toBe("idle");
+        expect((await runtime.for(maya).threads.messages(thread)).at(-1)?.text).toBe(
+            "Arriving Tuesday.",
+        );
+        await session.send("Escalate");
+        const threads = runtime.for(maya).threads;
+        expect((await threads.get(thread))?.handedOff).toBe("support");
+        await session.send("Supervisor only");
+        await session.press("order", "details", "42");
+        expect(session.getState().status).toBe("idle");
+        expect((await threads.messages(thread)).slice(-2).map((m) => m.text)).toEqual([
+            "Supervisor only",
+            "Pressed \"Details\" on order (42)",
+        ]);
+        expect(api.requests).toHaveLength(5);
+        expect(await threads.resume(thread)).toBe(true);
+        expect(await threads.resume(thread)).toBe(false);
+        await session.send("Back to tracking");
+        expect((await threads.messages(thread)).at(-1)?.text).toBe("Tracking resumed.");
+        await expect.poll(pending).toEqual([]);
+        expect(texts()).toEqual(["In transit"]);
+    },
+);
+it("records queued and subsequent web messages while a supervisor owns the conversation", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const teamLookup = tool({
+        name: "find_team",
+        description: "Find an available supervisor",
         effect: "read",
-        show: order,
         input: z.object({}),
         async run() {
-            return { id: "42" };
+            started.resolve();
+            await release.promise;
+            return "support";
         },
     });
-    const helper = agent({
-        name: "shop",
-        instructions: "Look up orders",
-        tools: [lookup],
+    const model = "claude-sonnet-5-5";
+    const api = await modelServer("anthropic", model, [
+        { prompt: "Get a supervisor", reply: { name: "find_team", id: "find", input: {} } },
+        {
+            result: { id: "find", content: "support" },
+            reply: {
+                name: "handoff",
+                id: "transfer",
+                input: { to: "support", note: "Take over this case" },
+            },
+        },
+    ]);
+    onTestFinished(api.close);
+    const assistant = agent({
+        name: "desk",
+        instructions: "Route to the available team",
         model: anthropic(model, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+        tools: [teamLookup],
+        handoffs: [person("support")],
     });
-    const runtime = createRuntime({ agents: [helper], channels: channels(), store });
+    const runtime = createRuntime({ store, agents: [assistant], channels: [web()] });
     runtimes.push(runtime);
-    mount(runtime, helper);
-    await linqFake.inbound(MAYA_PHONE, "Order status");
-    await expect.poll(texts).toEqual(["In transit"]);
-    const thread = "linq:" + linqFake.chatFor(MAYA_PHONE).id;
-    const session = createChatSession({
-        url: app.url + "/web-own",
-        thread,
-        headers: { "x-user": "maya" },
-    });
-    await session.send("Show order");
-    expect(session.getState().items).toContainEqual(expect.objectContaining({ name: "order" }));
-    expect(
-        (await webPost("/web/actions", { thread, widget: "order", action: "details" })).status,
-    ).toBe(400);
-    await session.press("order", "details", "42");
-    expect(session.getState().status).toBe("idle");
-    expect((await runtime.for(maya).threads.messages(thread)).at(-1)?.text).toBe(
-        "Arriving Tuesday.",
-    );
-    await expect.poll(pending).toEqual([]);
-    expect(texts()).toEqual(["In transit"]);
+    app.mount("/web", handler(runtime, "web", { agent: assistant, identify: async () => maya }));
+    const post = (text: string) => webPost("/web/messages", { text, thread: "case" });
+    const first = post("Get a supervisor");
+    await Promise.race([started.promise, first]);
+    const second = post("Extra context");
+    const client = runtime.for(maya);
+    try {
+        await expect.poll(() => client.runs.list({ thread: "web:case" })).toHaveLength(2);
+    } finally {
+        release.resolve();
+    }
+    for (const response of await Promise.all([first, second])) {
+        expect(response.status).toBe(200);
+        await response.json();
+    }
+    const last = await post("Another detail");
+    expect(last.status).toBe(202);
+    expect(await last.json()).toEqual({ thread: "case", recorded: true });
+    expect((await client.threads.messages("web:case")).slice(-2).map((m) => m.text)).toEqual([
+        "Extra context",
+        "Another detail",
+    ]);
+    expect(await runtime.for({ ...maya, user: "other" }).threads.resume("web:case")).toBe(false);
+    expect((await client.threads.get("web:case"))?.handedOff).toBe("support");
+    expect(api.requests).toHaveLength(2);
 });

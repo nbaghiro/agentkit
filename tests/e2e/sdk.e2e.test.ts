@@ -5,6 +5,7 @@ import { z } from "zod";
 import { afterAll, afterEach, beforeEach, onTestFinished, expect, it } from "vitest";
 import { build } from "esbuild";
 import { chromium, firefox, webkit } from "playwright";
+import { businessServer } from "../support/business-server.ts";
 import { serveApp } from "../support/sdk-channels.ts";
 import { handler, web } from "@agentkit/sdk/channels";
 import {
@@ -28,7 +29,7 @@ let schema: string;
 const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const requester = { workspace: "north", user: "maya" };
 const reviewer = { workspace: "north", user: "lee" };
-async function assistantModel(steps: Exchange[]) {
+async function assistantModel(steps: Parameters<typeof modelServer>[2]) {
     const name = "claude-sonnet-5-5";
     const api = await modelServer("anthropic", name, steps);
     onTestFinished(api.close);
@@ -1274,4 +1275,325 @@ it("requires fresh review when a publishing tool changes connection across resta
         { actor: "customer" },
         { actor: "customer" },
     ]);
+});
+
+it.each([true, false])(
+    "erases a departed customer's historical assistant replies before resuming another run (tracing %s)",
+    async (tracePrompts) => {
+        const secret = "Invoice ref: AC-483019";
+        const keep = "Invoice ref: AC-483018";
+        const model = await assistantModel([
+            { prompt: "Check mine", reply: keep },
+            { prompt: "Check theirs", reply: secret },
+            {
+                prompt: "Prepare report",
+                check: (body) => expect(JSON.stringify(body)).toContain(secret),
+                reply: { name: "ask_user", id: "month", input: { question: "Which month?" } },
+            },
+            {
+                result: { id: "month", content: "April" },
+                forbid: [secret, "Check theirs"],
+                check: (body) => expect(JSON.stringify(body)).toContain(keep),
+                reply: "Ready",
+            },
+        ]);
+        const billing = agent({
+            name: "billing",
+            instructions: "Check invoices",
+            model,
+            tools: [askUser],
+        });
+        const store = postgres({ pool, schema });
+        const open = () =>
+            createRuntime({ store, agents: [billing], authorize: () => true, tracePrompts });
+        const rt = open();
+        onTestFinished(() => rt.close());
+        const room = { thread: "invoices", audience: "shared" } as const;
+        await rt.for(requester).run(billing, "Check mine", room).result;
+        await rt.for(reviewer).run(billing, "Check theirs", room).result;
+        const run = rt.for(requester).run(billing, "Prepare report", room);
+        const [wait] = (await run.result).waits;
+        expect(JSON.stringify(await store.get(requester, run.id))).toContain(secret);
+        await rt.close();
+        const next = open();
+        onTestFinished(() => next.close());
+        await next.for(reviewer).erase();
+        const user = next.for(requester);
+        expect(
+            JSON.stringify([
+                await store.get(requester, run.id),
+                await user.runs.events(run.id),
+                await user.threads.messages(room.thread),
+            ]),
+        ).not.toContain(secret);
+        expect((await user.answer(wait!.id, "April")).result?.text).toBe("Ready");
+    },
+);
+
+it.each(["shared queue", "independent conversations"])(
+    "keeps simultaneous store inquiries separate on one provider endpoint (%s)",
+    async (mode) => {
+        const separate = mode === "independent conversations";
+        const shops = [
+            {
+                workspace: "north",
+                prompt: "Order 42 at North",
+                status: "shipped",
+                other: "private",
+            },
+            {
+                workspace: "south",
+                prompt: "Order 42 at South",
+                status: "private",
+                other: "shipped",
+            },
+        ];
+        const conversations = shops.map(({ workspace, prompt, status, other }) => {
+            const id = separate ? "lookup" : workspace;
+            const steps: Exchange[] = [
+                { prompt, reply: { name: "lookup_order", id, input: { id: 42 } } },
+                {
+                    result: { id, content: { status } },
+                    forbid: [other, "dispatch-only"],
+                    reply: status,
+                },
+            ];
+            return {
+                matches: (body: Record<string, unknown>) =>
+                    JSON.stringify(body.messages).includes(prompt),
+                steps,
+            };
+        });
+        const [north, south] = conversations.map((c) => c.steps);
+        const model = await assistantModel(
+            separate ? { conversations } : [north![0]!, south![0]!, north![1]!, south![1]!],
+        );
+        const first = Promise.withResolvers<void>();
+        const second = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const lookup = tool({
+            name: "lookup_order",
+            description: "Read order",
+            effect: "read",
+            input: z.object({ id: z.number() }),
+            async run({ id }, ctx) {
+                if (ctx.workspace === "north") {
+                    first.resolve();
+                    await second.promise;
+                } else {
+                    second.resolve();
+                    await release.promise;
+                }
+                const { rows } = await pool.query<{ status: string }>(
+                    `SELECT status FROM ${schema}.orders WHERE workspace=$1 AND id=$2`,
+                    [ctx.workspace, id],
+                );
+                return { ...rows[0]!, internal: "dispatch-only" };
+            },
+            toModel: ({ status }) => ({ status }),
+        });
+        const support = agent({
+            name: "support",
+            model: "fast",
+            instructions: "Check orders",
+            tools: [lookup],
+        });
+        const rt = createRuntime({
+            store: postgres({ pool, schema }),
+            agents: [support],
+            models: { fast: model },
+        });
+        onTestFinished(() => rt.close());
+        const run = ({ workspace, prompt }: (typeof shops)[number]) =>
+            rt.for({ workspace, user: "maya" }).run(support, prompt, { thread: "order-42" });
+        const a = run(shops[0]!);
+        await Promise.race([first.promise, a.result]);
+        const b = run(shops[1]!);
+        await Promise.race([second.promise, b.result]);
+        second.resolve();
+        const result = await a.result;
+        release.resolve();
+        expect([result.text, (await b.result).text]).toEqual(["shipped", "private"]);
+    },
+);
+it("resumes a delegated refund with a new manager, racing approvals and a lost processor response", async () => {
+    const bank = await businessServer(pool, schema);
+    onTestFinished(bank.close);
+    bank.loseNextRefundResponse();
+    const refund = tool({
+        name: "refund",
+        description: "Refund in cents",
+        effect: "pay",
+        retry: true,
+        input: z.object({ amount: z.number().int().positive() }),
+        async run(input, ctx) {
+            return z
+                .object({ amount: z.number(), token: z.string() })
+                .parse(await bank.request("refunds", ctx, input));
+        },
+        toModel: ({ amount }) => ({ amount }),
+    });
+    const finance = agent({
+        name: "finance",
+        instructions: "Handle refunds",
+        tools: [refund],
+        guardrails: { tools: { refund: { approvers: "managers" } } },
+        model: await assistantModel([
+            {
+                prompt: "Refund order 42",
+                reply: { name: "refund", id: "refund_42", input: { amount: 8500 } },
+            },
+            {
+                result: { id: "refund_42", content: { amount: 8500 } },
+                forbid: ["private processor"],
+                reply: "Refunded",
+            },
+        ]),
+    });
+    const desk = agent({
+        name: "desk",
+        instructions: "Handle support",
+        subagents: [finance],
+        model: await assistantModel([
+            {
+                prompt: "Refund 42",
+                reply: { name: "ask_finance", id: "delegate", input: { task: "Refund order 42" } },
+            },
+            { result: { id: "delegate" }, forbid: ["private processor"], reply: "Resolved" },
+        ]),
+    });
+    const open = (manager: string) => {
+        const rt = createRuntime({
+            store: postgres({ pool, schema }),
+            agents: [desk],
+            approvers: async () => [manager],
+        });
+        onTestFinished(() => rt.close());
+        return rt;
+    };
+    const initial = open(reviewer.user);
+    const run = initial.for(requester).run(desk, "Refund 42", { thread: "payments" });
+    const wait = (await run.result).waits[0]!;
+    expect(await initial.for(reviewer).waits.get(wait.id)).toMatchObject({
+        kind: "approval",
+        tool: "refund",
+        input: { amount: 8500 },
+    });
+    await initial.close();
+    const manager = { ...reviewer, user: "pat" };
+    const a = open(manager.user),
+        b = open(manager.user);
+    await expect(a.for(reviewer).approve(wait.id)).rejects.toMatchObject({
+        code: "wait_unavailable",
+    });
+    expect(bank.attempts).toEqual([]);
+    const decisions = await Promise.all([a, b].map((rt) => rt.for(manager).approve(wait.id)));
+    expect(decisions.map((d) => d.status).sort()).toEqual(["already", "approved"]);
+    expect(bank.attempts).toEqual([wait.callId, wait.callId]);
+    expect((await pool.query(`SELECT * FROM ${schema}.refunds`)).rows).toEqual([
+        { workspace: "north", operation: wait.callId, actor: "maya", amount: 8500 },
+    ]);
+    expect((await a.for(requester).runs.get(run.id))?.result?.text).toBe("Resolved");
+    expect(await a.for(requester).usage()).toMatchObject({ input: 32, output: 20 });
+});
+
+it("reschedules a conflicting booking and sends only the approved confirmation to the scoped CRM contact", async () => {
+    const api = await businessServer(pool, schema);
+    onTestFinished(api.close);
+    const contact = tool({
+        name: "contact",
+        description: "Find the customer",
+        effect: "read",
+        input: z.object({ id: z.string() }),
+        async run({ id }, ctx) {
+            return z
+                .object({ email: z.email(), note: z.string() })
+                .parse(await api.request("contacts/" + id, ctx));
+        },
+        toModel: ({ email }) => ({ email }),
+    });
+    const concierge = agent({
+        name: "concierge",
+        instructions: "Find the customer's email",
+        tools: [contact],
+        model: await assistantModel([
+            { prompt: "Customer 42", reply: { name: "contact", id: "crm", input: { id: "42" } } },
+            {
+                result: { id: "crm", content: { email: "maya@example.test" } },
+                forbid: ["staff-only billing note", "other@example.test"],
+                reply: "maya@example.test",
+            },
+        ]),
+    });
+    const book = tool({
+        name: "reserve",
+        description: "Reserve a time",
+        effect: "write",
+        input: z.object({ slot: z.string() }),
+        async run(input, ctx) {
+            return z
+                .object({ booked: z.boolean() })
+                .parse(await api.request("calendar", ctx, input));
+        },
+    });
+    const confirm = tool({
+        name: "confirm",
+        description: "Email confirmation",
+        effect: "send",
+        input: z.object({ recipient: z.email(), slot: z.string() }),
+        async run(input, ctx) {
+            return z.object({ sent: z.boolean() }).parse(await api.request("mail", ctx, input));
+        },
+    });
+    const visit = workflow({
+        name: "visit",
+        input: z.object({ customer: z.string(), slot: z.string() }),
+        async run(ctx, { customer, slot }) {
+            const recipient = await ctx.agent(concierge, "Customer " + customer);
+            if (!(await ctx.tool(book, { slot })).booked) {
+                slot = z
+                    .string()
+                    .parse(await ctx.ask("That time was taken. Which other time works?"));
+                if (!(await ctx.tool(book, { slot })).booked) return { sent: false };
+            }
+            return ctx.tool(confirm, { recipient, slot });
+        },
+    });
+    const open = () => {
+        const rt = createRuntime({
+            scope: requester,
+            store: postgres({ pool, schema }),
+            agents: [concierge],
+            workflows: [visit],
+        });
+        onTestFinished(() => rt.close());
+        return rt;
+    };
+    const first = open();
+    const run = first.run(visit, { customer: "42", slot: "10:00" });
+    const hold = (await run.result).waits[0]!;
+    expect(hold).toMatchObject({ tool: "reserve", input: { slot: "10:00" } });
+    await pool.query(`INSERT INTO ${schema}.calendar VALUES ('north','10:00','lee')`);
+    const question = (await first.approve(hold.id)).result!.waits[0]!;
+    expect(question.kind).toBe("question");
+    await first.close();
+    const next = open();
+    const replacement = (await next.answer(question.id, "11:00")).result!.waits[0]!;
+    expect(replacement).toMatchObject({ tool: "reserve", input: { slot: "11:00" } });
+    const mail = (await next.approve(replacement.id)).result!.waits[0]!;
+    const draft = { slot: "11:00", recipient: "maya@example.test" };
+    expect(mail).toMatchObject({ tool: "confirm", input: draft });
+    expect((await pool.query(`SELECT * FROM ${schema}.mail`)).rows).toEqual([]);
+    await next.approve(mail.id);
+    expect((await next.runs.get(run.id))?.result).toMatchObject({
+        status: "done",
+        output: { sent: true },
+    });
+    expect(
+        (await pool.query(`SELECT actor,slot FROM ${schema}.calendar ORDER BY slot`)).rows,
+    ).toEqual([
+        { actor: "lee", slot: "10:00" },
+        { actor: "maya", slot: "11:00" },
+    ]);
+    expect((await pool.query(`SELECT recipient,slot FROM ${schema}.mail`)).rows).toEqual([draft]);
 });

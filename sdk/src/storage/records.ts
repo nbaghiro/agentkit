@@ -137,6 +137,7 @@ function record(value: unknown): RunRecord {
         .string("schedule", true)
         .object("reviewed", true)
         .list("recalled", true)
+        .list("history", true)
         .count("version")
         .count("seq")
         .list("waits")
@@ -144,6 +145,9 @@ function record(value: unknown): RunRecord {
         .object("result", true)
         .object("child", true);
     if (c.value.reviewed !== undefined) check("reviewed output", c.value.reviewed).string("callId");
+    if (c.value.history !== undefined)
+        for (const source of c.value.history as unknown[])
+            check("historical reply", source).string("run").count("message").count("block");
     if (c.value.recalled !== undefined)
         for (const note of c.value.recalled as unknown[])
             check("a recalled memory", note).string("author").string("text");
@@ -316,6 +320,7 @@ export function guard(store: Store): Store {
         unfinished: async () => all(unfinished)(await store.unfinished()),
         outbox: async (filter) => all(outgoing)(await store.outbox(filter)),
         events: async (scope, run, options) => all(event)(await store.events(scope, run, options)),
+        ...(store.resumeThread ? { resumeThread: store.resumeThread.bind(store) } : {}),
         thread: async (owner, id) => maybe(thread)(await store.thread(owner, id)),
         async open(scope, id, audience, place) {
             jsonText(place, "Thread place", "invalid_record", true);

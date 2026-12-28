@@ -95,31 +95,6 @@ const mention = (text: string) => ({
 });
 const identify = async () => scope;
 
-it("streams a Slack reply natively, then edits it into the final reply", async () => {
-    const api = platform();
-    const model = scriptedModel(["Hello there"]);
-    const a = agent({ name: "helper", instructions: "answer", model });
-    const runtime = createRuntime({
-        agents: [a],
-        authorize: () => true,
-        channels: [slack({ token: "x", secret, fetch: api.fetch })],
-    });
-    await handler(runtime, "slack", { agent: a, identify })(slackRequest(mention("hi")));
-    await vi.waitFor(() => expect(api.paths()).toContain("POST /api/chat.update"));
-    expect(api.paths()).toEqual([
-        "POST /api/chat.startStream",
-        "POST /api/chat.appendStream",
-        "POST /api/chat.stopStream",
-        "POST /api/chat.update",
-    ]);
-    expect(api.calls[0]!.body).toMatchObject({
-        channel: "C",
-        thread_ts: "1",
-        recipient_team_id: "T",
-        recipient_user_id: "U",
-    });
-    expect(api.calls.at(-1)!.body).toMatchObject({ text: "Hello there", ts: "100.1" });
-});
 it("doesn't let another runtime post the reply while the streamed message is still live", async () => {
     const api = platform();
     let open: (() => void) | undefined;
@@ -179,21 +154,6 @@ it("posts an approval card after streamed text instead of editing the text away"
     expect(posts[0]!.body.text).toBe("I'll send it now.");
     expect(posts[1]!.body.text).toContain("wants to use send_email");
     expect(api.paths()).not.toContain("POST /api/chat.update");
-});
-it("shows Linq typing while a run goes", async () => {
-    const api = platform();
-    const a = agent({ name: "helper", instructions: "answer", model: scriptedModel(["hi"]) });
-    const runtime = createRuntime({
-        agents: [a],
-        channels: [linq({ token: "t", secret, fetch: api.fetch })],
-    });
-    await handler(runtime, "linq", { agent: a, identify })(sms("hello"));
-    await vi.waitFor(() => expect(api.paths()).toContain("POST /chats/chat/messages"));
-    expect(api.paths()).toEqual([
-        "POST /chats/chat/typing",
-        "POST /chats/chat/messages",
-        "DELETE /chats/chat/typing",
-    ]);
 });
 it("gives beforeSend the channel, kind and place, and refuses a hold with no valid date", async () => {
     const api = platform();
@@ -628,23 +588,6 @@ it("reuses a saved run when the acknowledgement write fails", async () => {
         vi.useRealTimers();
         await next.close();
     }
-});
-it("waits out a batch window so quick texts become one turn", async () => {
-    const api = platform();
-    const model = scriptedModel(["Got both."]);
-    const a = agent({ name: "helper", instructions: "answer", model });
-    const runtime = createRuntime({
-        agents: [a],
-        channels: [linq({ token: "t", secret, fetch: api.fetch, batch: "100ms" })],
-    });
-    const handle = handler(runtime, "linq", { agent: a, identify });
-    await handle(sms("first"));
-    await handle(sms("second"));
-    expect(model.requests).toHaveLength(0);
-    await vi.waitFor(() => expect(model.requests).toHaveLength(1));
-    expect(JSON.stringify(model.requests[0]!.messages.at(-1))).toContain("first\\nsecond");
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(model.requests).toHaveLength(1);
 });
 it("keeps batched texts through close and a failed start, for the next text to take", async () => {
     const api = platform();

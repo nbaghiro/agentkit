@@ -455,7 +455,7 @@ type Answer =
 API shorthand
 
 ```text
-client.threads.list()  .get(id)  .messages(id, { before?, limit? })  .add(id, { text, audience?, id? })
+client.threads.list()  .get(id)  .resume(id)  .messages(id, { before?, limit? })  .add(id, { text, audience?, id? })
 client.waits.list({ thread?, kind?, status?, limit?, before? }?)  .get(id)
 client.memory.list({ per?, owner? }?)  .search({ query })  .add({ text, per?, owner?, importance? })  .update(id, { text })  .delete(id)
 client.schedules.add(agentOrWorkflowOrName, { every | cron | at, input, overlap?, timezone?, catchup? })  .list()  .pause(id)  .resume(id)  .delete(id)  .runNow(id)
@@ -470,6 +470,7 @@ All filters narrow the current scope. Export and erasure apply to the bound user
 
 - `runs.list` returns run summaries newest first, 50 a page unless `limit` says otherwise (at most 500). Pass the last run's id as `before` for the next page. `runs.events` returns up to 1000 stored events after `after`. `runs.follow` yields stored events after `after` as they are saved and ends once the run is done or waits on a person with nothing stored after the wait. To follow the next segment, pass the open wait event’s sequence as `after`. This lets you subscribe before submitting an answer. Aborting `signal` stops replay without cancelling the run.
 - `waits.list` returns open waits, newest first. With `status` (`"approved"`, `"declined"`, `"answered"`, `"expired"` or `"cancelled"`) it lists up to 500 visible waits settled that way. Pass `limit` (1–500) to bound either list and the last wait’s ID as `before` for the next page. The cursor must still be visible and match the filters. Open lists and `waits.get` omit overdue waits even before the expiry timer settles them.
+- `await client.threads.resume(id)` returns a human-owned thread to the assistant. It returns `true` only when it clears the handoff. A shared thread requires read and write access. The next incoming message starts the assistant.
 - `threads.list` returns `{ id }` for each thread the person can see.
 - `export()` reads runs a page at a time and returns their summaries, never state or events. `erase()` also takes the person's words out of copies in other people's runs (see [memory](memory.md#retention)).
 - Schedules need a durable driver: without one, `schedules.add` throws `unavailable`.

@@ -115,6 +115,11 @@ it("starts a run from a text, shows typing and splits the reply into bubbles", a
     expect(sends.every((s) => !s.overrideOptOut)).toBe(true);
     await expect.poll(() => fake.typing.map((t) => t.action)).toEqual(["start", "stop"]);
     expect(fake.typing.every((t) => t.chatId === chat())).toBe(true);
+    expect(
+        fake.calls
+            .filter((c) => c.path.startsWith("/chats/"))
+            .map((c) => c.method + " " + c.path.split("/").at(-1)),
+    ).toEqual(["POST typing", "POST messages", "POST messages", "DELETE typing"]);
     expect(model.requests[0]?.messages.at(-1)?.content).toEqual([
         { type: "text", text: "where is order 42?" },
     ]);
@@ -206,7 +211,9 @@ it("stops every send after STOP until START, and answers HELP either way", async
 it("batches quick texts into one run when batching is on", async () => {
     const { model } = boot(["Got all three."], { batch: "1s" });
     for (const text of ["one", "two", "three"]) await fake.inbound(MAYA, text);
+    expect(model.requests).toHaveLength(0);
     await sent("Got all three.");
+    expect(texts()).toEqual(["Got all three."]);
     expect(model.requests).toHaveLength(1);
     expect(model.requests[0]?.messages.at(-1)?.content).toEqual([
         { type: "text", text: "one\ntwo\nthree" },

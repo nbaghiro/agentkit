@@ -52,9 +52,10 @@ const call = { id: "call_42", name: "locate", input: { box: 42 } };
 const instructions = "Use the inventory tool";
 const ask = { prompt: query, system: instructions, tools: ["locate"], reply: call };
 const answer = "Montréal • shelf 7";
+const privateNote = "Invoice \\north\\42\nOwner \"Maya\"";
 const found = {
     result: { id: call.id, content: { location: answer } },
-    forbid: ["staffOnly"],
+    forbid: ["staffOnly", privateNote],
     reply: answer,
 };
 
@@ -287,6 +288,7 @@ for (const [problem, reason] of [
     ["wrong ID", "Wrong tool result ID"],
     ["empty status", "Tool result"],
     ["leaked note", "Private field"],
+    ["escaped note", "Private field"],
     ["unknown tool", "Undeclared tool"],
     ["extra request", "Unexpected extra model call"],
 ] as const) {
@@ -307,6 +309,9 @@ for (const [problem, reason] of [
                                     ? {}
                                     : {
                                           location: answer,
+                                          ...(problem === "escaped note"
+                                              ? { memo: privateNote }
+                                              : {}),
                                           ...(problem === "leaked note"
                                               ? { staffOnly: "gate" }
                                               : {}),

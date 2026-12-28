@@ -148,6 +148,10 @@ export function createChatSession(initial: ChatOptions): ChatSession {
                 body: JSON.stringify({ text: trimmed, ...(thread ? { thread } : {}) }),
                 signal: controller.signal,
             });
+            if (response.status === 202) {
+                if (!controller.signal.aborted) dispatch({ type: "closed" });
+                return;
+            }
             await read(response, controller.signal);
         });
     }
@@ -216,6 +220,10 @@ export function createChatSession(initial: ChatOptions): ChatSession {
                 body: JSON.stringify({ thread, widget, action, ...(value ? { value } : {}) }),
                 signal: controller.signal,
             });
+            if (pressed.status === 202) {
+                if (!controller.signal.aborted) dispatch({ type: "closed" });
+                return;
+            }
             const body: unknown = pressed.ok ? await pressed.json() : null;
             const run =
                 typeof body === "object" && body !== null && "run" in body ? body.run : undefined;

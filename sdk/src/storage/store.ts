@@ -165,6 +165,7 @@ export type RunRecord = {
     schedule?: string;
     reviewed?: { callId: string; shown: unknown };
     recalled?: { author: string; text: string }[];
+    history?: { run: RunId; message: number; block: number }[];
     handoff?: Handoff;
     reply?: Result["status"];
     replyCode?: ErrorCode;
@@ -312,6 +313,7 @@ export interface Store {
     // Replaces stored events of a run, for erasure.
     redact(scope: Actor, run: string, events: RunEvent[]): Promise<void>;
     // Threads belong to a person (private) or to the workspace's user "" (shared).
+    resumeThread?(owner: Actor, id: string, team: string): Promise<boolean>;
     thread(owner: Actor, id: string): Promise<ThreadInfo | undefined>;
     threads(owner: Actor): Promise<ThreadInfo[]>;
     // Creates a channel's thread with its home, adding `scope.user` as a participant, or returns
@@ -743,6 +745,12 @@ export function memoryStore(): Store {
                 run,
                 stored.map((e) => changed.get(e.seq) ?? e),
             );
+        },
+        async resumeThread(owner, id, team) {
+            const info = threads.get(threadKey(owner, id))?.info;
+            if (!info || info.handedOff !== team) return false;
+            delete info.handedOff;
+            return true;
         },
         async thread(owner, id) {
             const t = threads.get(threadKey(owner, id));

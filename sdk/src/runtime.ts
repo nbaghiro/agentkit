@@ -3022,10 +3022,11 @@ function conversation(
     input: string,
     speaker: string,
     files: FileRef[] = [],
+    history?: RunRecord["history"],
 ): Message[] {
     const said = (author: string, text: string) =>
         shared ? JSON.stringify({ from: author, text }) : text;
-    const turns: { role: Message["role"]; text: string }[] = [];
+    const turns: { role: Message["role"]; text: string; run?: RunId }[] = [];
     let left = budget;
     for (const m of [...entries].reverse()) {
         if (left <= 0) break;
@@ -3033,7 +3034,11 @@ function conversation(
         if (!m.text.trim() && !sent) continue;
         const text = clip(m.text + sent, left);
         left -= text.length;
-        turns.unshift({ role: m.role, text: m.role === "user" ? said(m.author, text) : text });
+        turns.unshift({
+            role: m.role,
+            ...(m.run ? { run: m.run } : {}),
+            text: m.role === "user" ? said(m.author, text) : text,
+        });
     }
     while (turns[0]?.role === "assistant") turns.shift();
     turns.push({ role: "user", text: said(speaker, input) });
@@ -3041,6 +3046,12 @@ function conversation(
     for (const turn of turns) {
         const last = messages.at(-1);
         const block = { type: "text" as const, text: turn.text };
+        if (history && turn.role === "assistant" && turn.run)
+            history.push({
+                run: turn.run,
+                message: messages.length - (last?.role === turn.role ? 1 : 0),
+                block: last?.role === turn.role ? last.content.length : 0,
+            });
         if (last?.role === turn.role) last.content.push(block);
         else messages.push({ role: turn.role, content: [block] });
     }
@@ -3311,10 +3322,28 @@ async function drive(
             }
             if (!allowed) return result("stopped");
         }
+        const recordInput = (thread: string) =>
+            data.append(
+                thread,
+                {
+                    id: r.id + ":in",
+                    run: r.id,
+                    role: "user",
+                    author: r.scope.user,
+                    text: r.input,
+                    ...(r.files?.length ? { files: r.files } : {}),
+                    at: r.created,
+                },
+                r.audience,
+            );
         const locked = threadOwner(r).user;
-        await data.checkThread(r);
+        const thread = await data.checkThread(r);
         // A shared thread may have appeared during authorization. Rejoin under its lock.
         if (!r.parent && locked !== threadOwner(r).user) throw threadChanged;
+        if (r.origin && r.thread && !r.parent && !r.seq && thread?.handedOff) {
+            await recordInput(r.thread);
+            return result("done");
+        }
         if (settled) {
             const index = r.waits.findIndex((w) => w.id === settled?.id);
             if (index >= 0) r.waits[index] = settled;
@@ -3419,20 +3448,7 @@ async function drive(
                 r.thread && !r.parent && limit !== false
                     ? await data.threads.messages(r.thread, { limit })
                     : [];
-            if (r.thread && !r.parent)
-                await data.append(
-                    r.thread,
-                    {
-                        id: r.id + ":in",
-                        run: r.id,
-                        role: "user",
-                        author: r.scope.user,
-                        text: r.input,
-                        ...(r.files?.length ? { files: r.files } : {}),
-                        at: r.created,
-                    },
-                    r.audience,
-                );
+            if (r.thread && !r.parent) await recordInput(r.thread);
             // A subagent's task comes from its parent agent, so it isn't labelled as anyone's.
             r.state.messages = conversation(
                 previous.filter((m) => m.run !== r.id),
@@ -3441,6 +3457,7 @@ async function drive(
                 r.input,
                 r.scope.user,
                 r.files,
+                r.audience === "shared" && !r.parent ? (r.history = []) : undefined,
             );
             emit({ type: "start", model: must(models(shared, a)[0], "model").id });
             await save(store, root);

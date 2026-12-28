@@ -65,7 +65,7 @@ Run `pnpm example shared-threads` to see how two people share a conversation.
 
 - Each message reaches the model as a separate JSON block, for example `{"from":"maya","text":"…"}`. The runtime identifies the current speaker separately. A name typed inside the message stays part of its text.
 - Access, credentials and [review permissions](approvals.md) follow the speaker. Personal memories stay out of shared recall, and the personal memory tools refuse access.
-- Slack and Linq can record messages without starting a run. Slack responds to direct messages and app mentions. Linq responds in private chats. After a human handoff, the platform records messages for the host to handle. Use `threads.add` to backfill earlier messages.
+- Slack and Linq can record messages without starting a run. Slack responds to direct messages and app mentions. Linq responds in private chats. After a human handoff, the platform records messages for the host to handle. Use `threads.add` to backfill earlier messages. Once the human is done, `await client.threads.resume(id)` clears the handoff without replaying those messages. The built-in stores update the thread only if it still belongs to the same team. Custom stores need `resumeThread(owner, id, team)` for this operation.
 
 ## The `memory` field
 
@@ -163,7 +163,7 @@ await client.memory.delete(note.id);
 
 Memories and threads persist until deleted. The store keeps run records and events until the person is erased.
 
-`client.erase()` removes the person's runs and their events, private threads, personal memories, grants and other values. In shared threads it removes their messages, the replies of their runs and their place as a participant, and it deletes the shared memories they wrote. It then goes through every other run in the workspace, a page at a time, and takes out copies of their words: their turns in shared-thread history (in run state and in `prompt` events), text that exactly matches one of their messages, and their name and answer on waits they answered, which become `by: ""` with no value. It throws `conflict` while the person has a run that is running or waiting, and when another run keeps changing while it works; stop the runs or run it again.
+`client.erase()` removes the person's runs and their events, private threads, personal memories, grants and other values. In shared threads it removes their messages, the replies of their runs and their place as a participant, and it deletes the shared memories they wrote. It then goes through every other run in the workspace, a page at a time, and takes out copies of their words: their turns and the assistant replies from their runs in shared-thread history (in run state and in `prompt` events), text that exactly matches one of their messages, and their name and answer on waits they answered, which become `by: ""` with no value. It throws `conflict` while the person has a run that is running or waiting, and when another run keeps changing while it works; stop the runs or run it again.
 
 The built-in `search_thread`, `search_memories` and `list_memories` tools return attributed rows. Erasure replaces the departing person’s rows, including assistant replies identified by their source run, with `[erased]` in stored results, prompt history and output reviews, including when the source note was deleted earlier. If the model received a truncated result that included an erased row, the SDK removes that fragment as a whole.
 
