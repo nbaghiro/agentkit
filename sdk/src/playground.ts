@@ -550,7 +550,11 @@ const page = String.raw`
             if (!el("form button").disabled)
                 send("/messages", { text: el("form input").value, thread: "demo" });
         };
-        el("#speaker").onchange = refresh;
+        el("#speaker").onchange = () => {
+            el("form").reset();
+            for (const id of ["#chat", "#waits", "#runs", "#trace", "#error"]) el(id).replaceChildren();
+            refresh();
+        };
         el("#runs").onchange = trace;
         refresh();
     </script>

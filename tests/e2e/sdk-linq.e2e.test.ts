@@ -1,12 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished } from "vitest";
 import { z } from "zod";
-import { agent, createRuntime, tool, type Runtime, type Tool } from "@agentkit/sdk";
+import {
+    agent,
+    createRuntime,
+    tool,
+    type Runtime,
+    type Tool,
+    type ModelProvider,
+} from "@agentkit/sdk";
 import { handler, linq, optedOut, type Receipt } from "@agentkit/sdk/channels";
 import { postgres } from "@agentkit/sdk/postgres";
 import { scriptedModel, toolCall, type Script } from "@agentkit/sdk/testing";
 import { FakeLinqServer } from "../support/linq-server.ts";
+import { openPage, mountReact } from "../support/browser.ts";
+import { modelServer } from "../support/model-server.ts";
+import { anthropic } from "@agentkit/sdk/anthropic";
 import { serveApp } from "../support/sdk-channels.ts";
 
 const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
@@ -20,6 +30,7 @@ let runtime: Runtime | undefined;
 
 beforeAll(async () => {
     await store.migrate();
+    await pool.query(`CREATE TABLE ${schema}.actions (actor text, body text)`);
     app = await serveApp();
     fake = await FakeLinqServer.start({ webhookUrl: app.url + "/linq" });
 });
@@ -31,30 +42,37 @@ afterAll(async () => {
     await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await pool.end();
 });
-beforeEach(() => fake.reset());
+beforeEach(async () => {
+    fake.reset();
+    await pool.query(`DELETE FROM ${schema}.actions`);
+});
 afterEach(async () => {
     await runtime?.close();
     runtime = undefined;
 });
 
-const acting = (effect: "write" | "pay", ran: string[]) =>
+const actions = async () =>
+    (await pool.query<{ actor: string; body: string }>(`SELECT actor,body FROM ${schema}.actions`))
+        .rows;
+const acting = (effect: "write" | "pay") =>
     tool({
         name: effect === "pay" ? "pay_invoice" : "post_update",
         description: "Act once the person says yes",
         effect,
         input: z.object({ body: z.string() }),
-        async run({ body }) {
-            ran.push(body);
+        async run({ body }, ctx) {
+            await pool.query(`INSERT INTO ${schema}.actions VALUES ($1,$2)`, [ctx.user, body]);
             return { done: true };
         },
     });
-function boot(
-    script: Script[],
-    options: { tools?: Tool[]; batch?: "1s"; receipts?: Receipt[]; images?: boolean } = {},
-) {
+type SmsOptions = { tools?: Tool[]; batch?: "1s"; receipts?: Receipt[]; images?: boolean };
+function boot(script: Script[], options: SmsOptions = {}) {
     const model = scriptedModel(script, undefined, {
         ...(options.images ? { capabilities: { input: ["text", "image"] } } : {}),
     });
+    return { model, runtime: mount(model, options) };
+}
+function mount(model: ModelProvider, options: SmsOptions) {
     const helper = agent({
         name: "helper",
         instructions: "Help by text.",
@@ -89,7 +107,7 @@ function boot(
         }),
     );
     app.mount("/web", handler(runtime, "web", { agent: helper, identify: async () => null }));
-    return { model, runtime };
+    return runtime;
 }
 const texts = () => fake.sendsTo(MAYA).map((s) => s.text);
 const sent = (text: string) => expect.poll(texts, { timeout: 5000 }).toContain(text);
@@ -126,57 +144,109 @@ it("starts a run from a text, shows typing and splits the reply into bubbles", a
 });
 
 it("approves a write with a typed YES", async () => {
-    const ran: string[] = [];
     boot([[toolCall("post_update", { body: "Shipped" })], "Posted."], {
-        tools: [acting("write", ran)],
+        tools: [acting("write")],
     });
     await fake.inbound(MAYA, "post that it shipped");
     await expect.poll(texts).toContainEqual(expect.stringContaining("Reply YES to approve"));
     expect(texts()[0]).toContain("helper wants to use post_update.");
     await fake.inbound(MAYA, "Yes!");
     await sent("Posted.");
-    expect(ran).toEqual(["Shipped"]);
+    expect(await actions()).toEqual([{ actor: "maya", body: "Shipped" }]);
 });
 
-it("refuses YES for a pay approval with the link, which then approves it", async () => {
-    const ran: string[] = [];
-    boot([[toolCall("pay_invoice", { body: "INV-7" })], "Paid."], {
-        tools: [acting("pay", ran)],
-    });
-    await fake.inbound(MAYA, "pay INV-7");
-    await expect.poll(texts).toContainEqual(expect.stringContaining("Approve or decline here:"));
-    const link = new URL(/https?:\/\/\S+/.exec(texts().join("\n"))![0]);
-    expect(link.origin + link.pathname).toBe(app.url + "/approve");
-    // The token is in the fragment, which a browser never sends to a server.
-    expect(link.search).toBe("");
-    const fragment = new URLSearchParams(link.hash.slice(1));
-    await fake.inbound(MAYA, "YES");
-    await sent(
-        "This request can't be approved by text. Use the link in it, or answer it in the app.",
-    );
-    expect(ran).toEqual([]);
-    const wait = fragment.get("wait")!;
-    const token = fragment.get("token")!;
-    const forged = await fetch(app.url + "/web/waits/" + wait, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ verb: "approve", token: token + "x" }),
-    });
-    expect(forged.status).toBe(401);
-    // The page reads the wait with the token in a header.
-    const shown = await fetch(app.url + "/web/waits/" + wait, {
-        headers: { "agentkit-link": token },
-    });
-    expect(await shown.json()).toMatchObject({ name: "approval", data: { tool: "pay_invoice" } });
-    const answered = await fetch(app.url + "/web/waits/" + wait, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ verb: "approve", token }),
-    });
-    expect(answered.status).toBe(200);
-    await sent("Paid.");
-    expect(ran).toEqual(["INV-7"]);
-});
+it.each(["Approve", "Decline"])(
+    "requires the signed SMS link for a payment, honors %s and rejects a stale second click",
+    async (decision) => {
+        const approved = decision === "Approve";
+        const reply = approved ? "Paid." : "Payment declined.";
+        const name = "claude-sonnet-5-5";
+        const api = await modelServer("anthropic", name, [
+            {
+                prompt: "pay INV-7",
+                reply: { id: "pay", name: "pay_invoice", input: { body: "INV-7" } },
+            },
+            {
+                result: approved
+                    ? { id: "pay", content: { done: true } }
+                    : { id: "pay", error: true },
+                reply,
+            },
+        ]);
+        onTestFinished(api.close);
+        const rt = mount(
+            anthropic(name, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+            { tools: [acting("pay")] },
+        );
+        await mountReact(
+            app,
+            "/approve",
+            `
+        import {ApprovalWidget} from "@agentkit/sdk/react";
+        const params = new URLSearchParams(location.hash.slice(1));
+        const path = "/web/waits/" + encodeURIComponent(params.get("wait"));
+        const token = params.get("token");
+        async function answer(verb) {
+            const response = await fetch(path, {
+                method: "POST",
+                headers: {"content-type":"application/json"},
+                body: JSON.stringify({verb,token})
+            });
+            if (!response.ok) throw Error("Answer failed");
+            const {status} = await response.json();
+            root.render(status);
+        }
+        fetch(path,{headers:{"agentkit-link":token}}).then(async response=>{
+            if(!response.ok) throw Error("Lookup failed");
+            const widget=await response.json();
+            root.render(createElement(ApprovalWidget,{...widget,answer}));
+        });
+    `,
+        );
+        await fake.inbound(MAYA, "pay INV-7");
+        await expect
+            .poll(texts)
+            .toContainEqual(expect.stringContaining("Approve or decline here:"));
+        const link = new URL(/https?:\/\/\S+/.exec(texts().join("\n"))![0]);
+        expect(link.origin + link.pathname).toBe(app.url + "/approve");
+        // The token is in the fragment, which a browser never sends to a server.
+        expect(link.search).toBe("");
+        const fragment = new URLSearchParams(link.hash.slice(1));
+        await fake.inbound(MAYA, "YES");
+        await sent(
+            "This request can't be approved by text. Use the link in it, or answer it in the app.",
+        );
+        expect(await actions()).toEqual([]);
+        const wait = fragment.get("wait")!;
+        const token = fragment.get("token")!;
+        const forged = await fetch(app.url + "/web/waits/" + wait, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ verb: "approve", token: token + "x" }),
+        });
+        expect(forged.status).toBe(401);
+        const page = await openPage();
+        const other = await page.context().newPage();
+        for (const tab of [page, other]) {
+            const response = await tab.goto(link.href);
+            expect(response?.url()).toBe(app.url + "/approve");
+            await tab.getByText("helper wants to use pay_invoice.", { exact: true }).waitFor();
+            expect(await tab.locator("pre").innerText()).toContain("INV-7");
+        }
+        expect(await actions()).toEqual([]);
+        await page.getByRole("button", { name: decision }).click();
+        const status = approved ? "approved" : "declined";
+        await page.getByText(status, { exact: true }).waitFor();
+        await sent(reply);
+        await other.getByRole("button", { name: approved ? "Decline" : "Approve" }).click();
+        await other.getByText("already", { exact: true }).waitFor();
+        expect(await rt.for(maya).waits.list({ status })).toContainEqual(
+            expect.objectContaining({ id: wait, status, tool: "pay_invoice" }),
+        );
+        expect(await actions()).toEqual(approved ? [{ actor: "maya", body: "INV-7" }] : []);
+        expect(texts().filter((t) => t === reply)).toHaveLength(1);
+    },
+);
 
 it("stops every send after STOP until START, and answers HELP either way", async () => {
     const { model, runtime } = boot(["Reminder: pay rent.", "Back again."]);

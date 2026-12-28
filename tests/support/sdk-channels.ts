@@ -4,7 +4,11 @@ import type { AddressInfo } from "node:net";
 
 export type Route = (request: Request) => Promise<Response>;
 
-async function toRequest(base: string, req: IncomingMessage): Promise<Request> {
+async function toRequest(
+    base: string,
+    req: IncomingMessage,
+    signal: AbortSignal,
+): Promise<Request> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
     const headers = new Headers();
@@ -14,6 +18,7 @@ async function toRequest(base: string, req: IncomingMessage): Promise<Request> {
     const method = req.method ?? "GET";
     return new Request(base + (req.url ?? "/"), {
         method,
+        signal,
         headers,
         ...(method === "GET" || method === "HEAD" ? {} : { body: Buffer.concat(chunks) }),
     });
@@ -38,7 +43,9 @@ export async function serveApp() {
             return;
         }
         req.url = (req.url ?? "").slice(prefix.length) || "/";
-        toRequest(url, req)
+        const disconnected = new AbortController();
+        res.once("close", () => disconnected.abort());
+        toRequest(url, req, disconnected.signal)
             .then(route)
             .then((response) => write(res, response))
             .catch(() => res.writeHead(500).end());
