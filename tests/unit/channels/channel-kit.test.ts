@@ -942,8 +942,9 @@ describe("post and live", () => {
     };
     const event = (data: Record<string, unknown>) =>
         ({ run: "r", seq: 1, at: "", agent: "a", ...data }) as RunEvent;
-    const show = (ch: Channel, stream = true) =>
+    const show = (ch: Channel, stream = true, optedOut?: () => Promise<boolean>) =>
         live({
+            ...(optedOut ? { optedOut } : {}),
             dest: { channel: ch, place: {} },
             scope,
             key: "r",
@@ -1000,6 +1001,36 @@ describe("post and live", () => {
         ).rejects.toMatchObject({ kind: "unavailable" });
     });
     const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    it("stops live output and suppresses a replacement send after opt-out", async () => {
+        const { ch, calls } = sentBy();
+        let stopped = false;
+        const optedOut = async () => stopped;
+        const shown = show(ch, true, optedOut);
+        shown.event(event({ type: "text", delta: "Hello" }));
+        await tick();
+        stopped = true;
+        shown.event(event({ type: "text", delta: " private" }));
+        await shown.end();
+        await shown.close();
+        expect(calls).toEqual(["typing:true", "start", "append:Hello", "typing:false"]);
+        stopped = false;
+        const replacing = {
+            ...ch,
+            async edit(): Promise<never> {
+                stopped = true;
+                throw new ChannelError("rejected", "message_not_found");
+            },
+        };
+        await expect(
+            post(
+                { channel: replacing, place: {} },
+                message("update"),
+                { ...ctx, optedOut },
+                { ids: ["gone"] },
+            ),
+        ).rejects.toMatchObject({ kind: "opted_out" });
+        expect(calls).not.toContain("send:update");
+    });
     it("streams natively, rewrites after a retry and falls back to edits", async () => {
         const { ch, calls } = sentBy();
         const shown = show(ch);

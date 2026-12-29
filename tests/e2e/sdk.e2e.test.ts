@@ -3,8 +3,9 @@ import { modelServer, type Exchange } from "../support/model-server.ts";
 import { Pool } from "pg";
 import { z } from "zod";
 import { afterAll, afterEach, beforeEach, onTestFinished, expect, it } from "vitest";
-import { build } from "esbuild";
+import { openChat } from "../support/browser.ts";
 import { chromium, firefox, webkit } from "playwright";
+import { businessServer } from "../support/business-server.ts";
 import { serveApp } from "../support/sdk-channels.ts";
 import { handler, web } from "@agentkit/sdk/channels";
 import {
@@ -28,7 +29,7 @@ let schema: string;
 const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const requester = { workspace: "north", user: "maya" };
 const reviewer = { workspace: "north", user: "lee" };
-async function assistantModel(steps: Exchange[]) {
+async function assistantModel(steps: Parameters<typeof modelServer>[2]) {
     const name = "claude-sonnet-5-5";
     const api = await modelServer("anthropic", name, steps);
     onTestFinished(api.close);
@@ -363,23 +364,6 @@ for (const browserType of [chromium, firefox, webkit]) {
                 agent: writer,
                 identify: async () => ({ ...requester, user: "editor" }),
             });
-            const bundle = await build({
-                stdin: {
-                    resolveDir: import.meta.dirname,
-                    contents: `
-            import { createElement } from "react";
-            import { createRoot } from "react-dom/client";
-            import { Chat } from "@agentkit/sdk/react";
-            createRoot(document.querySelector("main")).render(createElement(Chat, {url:"/chat"}));
-        `,
-                },
-                platform: "browser",
-                bundle: true,
-                write: false,
-                jsx: "automatic",
-                conditions: ["agentkit-source"],
-                define: { "process.env.NODE_ENV": JSON.stringify("production") },
-            });
             const app = await serveApp();
             let interrupted = false;
             const resumes: string[] = [];
@@ -401,53 +385,31 @@ for (const browserType of [chromium, firefox, webkit]) {
                 );
                 return new Response(stream, { headers: response.headers });
             });
-            app.mount(
-                "/client.js",
-                async () =>
-                    new Response(bundle.outputFiles[0]!.text, {
-                        headers: { "content-type": "text/javascript" },
-                    }),
-            );
-            app.mount(
-                "/editor",
-                async () =>
-                    new Response(`<!doctype html><main></main><script src="/client.js"></script>`, {
-                        headers: { "content-type": "text/html" },
-                    }),
-            );
             const posts = async () =>
                 (
                     await pool.query<{ body: string }>(
                         `SELECT body FROM ${schema}.posts WHERE actor='editor'`,
                     )
                 ).rows;
-            const browser = await browserType.launch();
-            try {
-                const page = await browser.newPage();
-                page.setDefaultTimeout(8000);
-                await page.goto(app.url + "/editor");
-                const input = page.getByRole("textbox");
-                await input.fill("Draft a release update");
-                await input.press("Enter");
-                await page.getByRole("button", { name: "Send" }).waitFor();
-                await expect.poll(() => resumes.length).toBe(1);
-                expect(interrupted).toBe(true);
-                await page.getByText("Release ready.", { exact: true }).waitFor();
-                await input.fill("Publish that");
-                await input.press("Enter");
-                const review = page.getByRole("button", { name: decision, exact: true });
-                await review.waitFor();
-                await page.locator("[data-status=\"waiting\"]").waitFor();
-                expect(resumes).toHaveLength(1);
-                expect(await posts()).toEqual([]);
-                await review.click();
-                await page.getByText(confirmation, { exact: true }).waitFor();
-                expect(await posts()).toEqual(authorized ? [{ body: "Release ready." }] : []);
-            } finally {
-                await browser.close();
-                await app.close();
-                await runtime.close();
-            }
+            onTestFinished(() => runtime.close());
+            onTestFinished(() => app.close());
+            const { page, input } = await openChat(app, { engine: browserType });
+            await input.fill("Draft a release update");
+            await input.press("Enter");
+            await page.getByRole("button", { name: "Send" }).waitFor();
+            await expect.poll(() => resumes.length).toBe(1);
+            expect(interrupted).toBe(true);
+            await page.getByText("Release ready.", { exact: true }).waitFor();
+            await input.fill("Publish that");
+            await input.press("Enter");
+            const review = page.getByRole("button", { name: decision, exact: true });
+            await review.waitFor();
+            await page.locator("[data-status=\"waiting\"]").waitFor();
+            expect(resumes).toHaveLength(1);
+            expect(await posts()).toEqual([]);
+            await review.click();
+            await page.getByText(confirmation, { exact: true }).waitFor();
+            expect(await posts()).toEqual(authorized ? [{ body: "Release ready." }] : []);
         },
     );
 }
@@ -457,7 +419,11 @@ it("resumes a calendar question and connection under the original account after 
         INSERT INTO ${schema}.calendars VALUES ('lee','private','09:00')`);
     const model = await assistantModel([
         {
-            prompt: "Check tomorrow",
+            prompt: "Check availability",
+            reply: { id: "day", name: "ask_user", input: { question: "Which day?" } },
+        },
+        {
+            result: { id: "day", content: "tomorrow" },
             reply: {
                 id: "question",
                 name: "ask_user",
@@ -501,7 +467,7 @@ it("resumes a calendar question and connection under the original account after 
         createRuntime({
             agents: [planner],
             store: postgres({ pool, schema }),
-            scope: requester,
+            channels: [web()],
             async credentials(provider, scope) {
                 if (provider !== "calendar") return;
                 return (
@@ -512,17 +478,46 @@ it("resumes a calendar question and connection under the original account after 
                 ).rows[0]?.token;
             },
         });
-    const first = open();
-    const run = first.run(planner, "Check tomorrow");
-    const question = (await run.result).waits[0]!;
-    expect(question.kind).toBe("question");
-    const link = (await first.answer(question.id, "work")).result!.waits[0]!;
-    expect(link).toMatchObject({ kind: "connection", run: run.id });
+    const app = await serveApp();
+    onTestFinished(() => app.close());
+    const mount = () => {
+        const rt = open();
+        onTestFinished(() => rt.close());
+        app.mount("/chat", handler(rt, "web", { agent: planner, identify: async () => requester }));
+        return rt;
+    };
+    app.mount("/connect", async (request) => {
+        if (request.method !== "POST") return new Response(null, { status: 405 });
+        await pool.query(`INSERT INTO ${schema}.calendars VALUES ('maya','linked','14:00')`);
+        return new Response(null, { status: 204 });
+    });
+    const first = mount();
+    const { page, button, send, idle } = await openChat(app, { connect: true });
+    await send("Check availability");
+    const day = page.getByRole("textbox", { name: "Which day?" });
+    await day.waitFor();
+    expect(await button("Answer").isDisabled()).toBe(true);
+    await day.fill(" tomorrow ");
+    await day.press("Enter");
+    await button("work").waitFor();
+    expect(await button("personal").isVisible()).toBe(true);
+    const [choice] = await first.for(requester).waits.list();
+    expect(choice?.kind).toBe("question");
+    await button("work").click();
+    await button("Connect calendar").waitFor();
+    const [link] = await first.for(requester).waits.list();
+    expect(link).toMatchObject({ kind: "connection", run: choice!.run });
     await first.close();
-    await pool.query(`INSERT INTO ${schema}.calendars VALUES ('maya','linked','14:00')`);
-    const second = open();
-    expect((await second.answer(link.id)).result?.status).toBe("done");
-    expect((await second.runs.get(run.id))?.result?.text).toBe("Free at 14:00.");
+    const second = mount();
+    await button("Connect calendar").click();
+    await page.getByText("Free at 14:00.", { exact: true }).waitFor();
+    await idle();
+    expect(await second.for(requester).waits.list()).toEqual([]);
+    expect(await page.locator("[data-widget=settled]").count()).toBe(3);
+    expect((await second.for(requester).runs.get(choice!.run))?.result).toMatchObject({
+        status: "done",
+        text: "Free at 14:00.",
+    });
     await second.close();
 });
 
@@ -753,6 +748,127 @@ it("keeps identical approvals and grants separate across apps on one store", asy
         await sales.close();
     }
 });
+
+it.each(["search_thread", "search_memories", "list_memories"])(
+    "removes a departing teammate's %s results across restart before the next model call",
+    async (name) => {
+        const secret = "Dock C - after-hours access";
+        const reply = "Dock C - gate code 2948";
+        const kept = "Dock B - visitor access";
+        const model = await assistantModel([
+            {
+                prompt: "Prepare the access brief",
+                forbid: [secret],
+                reply: {
+                    id: "lookup",
+                    name,
+                    input: name === "list_memories" ? {} : { query: "Dock" },
+                },
+            },
+            {
+                result: { id: "lookup" },
+                check(body) {
+                    const history = JSON.stringify(body.messages);
+                    expect(history).toContain(secret);
+                    if (name === "search_thread") expect(history).toContain(reply);
+                    expect(history).toContain(kept);
+                },
+                reply: {
+                    id: "audience",
+                    name: "ask_user",
+                    input: { question: "Who is visiting?" },
+                },
+            },
+            {
+                result: { id: "audience", content: "Contractors" },
+                forbid: [secret],
+                check: (body) => expect(JSON.stringify(body.messages)).toContain(kept),
+                reply: "Meet at Dock B.",
+            },
+        ]);
+        const assistant = agent({
+            name: "concierge",
+            instructions: "Look up the access plan",
+            tools: [askUser],
+            memory: {
+                history: { recent: 1, search: true },
+                memories: { per: "workspace", tools: true, recall: { important: 0, relevant: 0 } },
+            },
+            model,
+        });
+        const store = postgres({ pool, schema });
+        const open = () =>
+            createRuntime({
+                agents: [assistant],
+                store,
+                authorize: () => true,
+                tracePrompts: true,
+            });
+        if (name === "search_thread") {
+            const access = agent({
+                name: "access",
+                instructions: "Help staff",
+                model: await assistantModel([{ prompt: "Get gate code", reply }]),
+            });
+            const runtime = createRuntime({
+                agents: [access],
+                store,
+                authorize: () => true,
+                scope: reviewer,
+            });
+            onTestFinished(() => runtime.close());
+            expect(
+                (
+                    await runtime.run(access, "Get gate code", {
+                        thread: "loading",
+                        audience: "shared",
+                    }).result
+                ).text,
+            ).toBe(reply);
+            await runtime.close();
+        }
+        const first = open();
+        onTestFinished(() => first.close());
+        const author = first.for(reviewer),
+            reader = first.for(requester);
+        const room = { thread: "loading", audience: "shared" } as const;
+        if (name === "search_thread") {
+            await author.threads.add(room.thread, {
+                text: secret,
+                audience: room.audience,
+                id: "access:1",
+            });
+            await reader.threads.add(room.thread, { text: kept });
+            await reader.threads.add(room.thread, { text: "Time for a shift change" });
+        } else {
+            await author.memory.add({ per: "workspace", text: secret });
+            await reader.memory.add({ per: "workspace", text: kept });
+        }
+        const run = reader.run(assistant, "Prepare the access brief", room);
+        const [wait] = (await run.result).waits;
+        expect(wait?.kind).toBe("question");
+        expect(JSON.stringify(await reader.runs.events(run.id))).toContain(secret);
+        await first.close();
+
+        const next = open();
+        onTestFinished(() => next.close());
+        const user = next.for(requester);
+        const leaving = next.for(reviewer);
+        for (const note of await leaving.memory.list())
+            if (note.author === reviewer.user) await leaving.memory.delete(note.id);
+        await leaving.erase();
+        const saved = JSON.stringify([
+            await store.get(requester, run.id),
+            await user.runs.events(run.id),
+        ]);
+        expect(saved).not.toContain(secret);
+        expect(saved).not.toContain("access:1");
+        expect(saved).not.toContain(reply);
+        expect(saved).toContain(kept);
+        expect((await user.answer(wait!.id, "Contractors")).result?.text).toBe("Meet at Dock B.");
+        expect(JSON.stringify(await user.runs.events(run.id))).not.toContain(secret);
+    },
+);
 
 it("erases recalled workspace notes from old prompts after source deletion", async () => {
     const reader = agent({
@@ -1094,4 +1210,608 @@ it("routes runs by app but shares a person's thread, memory and erasure within o
     } finally {
         await Promise.all([first.close(), second.close()]);
     }
+});
+
+it("requires fresh review when a publishing tool changes connection across restarts", async () => {
+    const store = postgres({ pool, schema });
+    const request = {
+        prompt: "Publish",
+        reply: { name: "publish", id: "draft", input: { text: "Update" } },
+    };
+    const done = { result: { id: "draft", content: "posted" }, reply: "Published" };
+    const open = async (connection: string, steps: Exchange[]) => {
+        const publish = tool({
+            name: "publish",
+            description: "Post the update",
+            effect: "send",
+            connection,
+            input: z.object({ text: z.string() }),
+            async run({ text }, ctx) {
+                await pool.query(`INSERT INTO ${schema}.posts VALUES ($1,$2,$3)`, [
+                    ctx.callId,
+                    ctx.credential,
+                    text,
+                ]);
+                return "posted";
+            },
+        });
+        const writer = agent({
+            name: "writer",
+            model: await assistantModel(steps),
+            instructions: "Publish updates",
+            tools: [publish],
+        });
+        const runtime = createRuntime({
+            scope: requester,
+            store,
+            agents: [writer],
+            credentials: async (id) => id,
+        });
+        onTestFinished(() => runtime.close());
+        return runtime;
+    };
+    const internal = await open("internal", [request]);
+    const [original] = (await internal.run("writer", "Publish").result).waits;
+    await internal.close();
+    const customer = await open("customer", [done, request, done]);
+    const changed = await customer.approve(original!.id, { remember: true });
+    expect(changed.result?.waits[0]).toMatchObject({ kind: "approval", connection: "customer" });
+    expect(await customer.grants.list()).toEqual([]);
+    await customer.approve(changed.result!.waits[0]!.id, { remember: true });
+    expect((await customer.run("writer", "Publish").result).text).toBe("Published");
+    await customer.close();
+    const external = await open("external", [request]);
+    expect((await external.run("writer", "Publish").result).waits[0]).toMatchObject({
+        kind: "approval",
+        connection: "external",
+    });
+    expect((await pool.query(`SELECT actor FROM ${schema}.posts`)).rows).toEqual([
+        { actor: "customer" },
+        { actor: "customer" },
+    ]);
+});
+
+it.each([true, false])(
+    "erases a departed customer's historical assistant replies before resuming another run (tracing %s)",
+    async (tracePrompts) => {
+        const secret = "Invoice ref: AC-483019";
+        const keep = "Invoice ref: AC-483018";
+        const model = await assistantModel([
+            { prompt: "Check mine", reply: keep },
+            { prompt: "Check theirs", reply: secret },
+            {
+                prompt: "Prepare report",
+                check: (body) => expect(JSON.stringify(body)).toContain(secret),
+                reply: { name: "ask_user", id: "month", input: { question: "Which month?" } },
+            },
+            {
+                result: { id: "month", content: "April" },
+                forbid: [secret, "Check theirs"],
+                check: (body) => expect(JSON.stringify(body)).toContain(keep),
+                reply: "Ready",
+            },
+        ]);
+        const billing = agent({
+            name: "billing",
+            instructions: "Check invoices",
+            model,
+            tools: [askUser],
+        });
+        const store = postgres({ pool, schema });
+        const open = () =>
+            createRuntime({ store, agents: [billing], authorize: () => true, tracePrompts });
+        const rt = open();
+        onTestFinished(() => rt.close());
+        const room = { thread: "invoices", audience: "shared" } as const;
+        await rt.for(requester).run(billing, "Check mine", room).result;
+        await rt.for(reviewer).run(billing, "Check theirs", room).result;
+        const run = rt.for(requester).run(billing, "Prepare report", room);
+        const [wait] = (await run.result).waits;
+        expect(JSON.stringify(await store.get(requester, run.id))).toContain(secret);
+        await rt.close();
+        const next = open();
+        onTestFinished(() => next.close());
+        await next.for(reviewer).erase();
+        const user = next.for(requester);
+        expect(
+            JSON.stringify([
+                await store.get(requester, run.id),
+                await user.runs.events(run.id),
+                await user.threads.messages(room.thread),
+            ]),
+        ).not.toContain(secret);
+        expect((await user.answer(wait!.id, "April")).result?.text).toBe("Ready");
+    },
+);
+
+it.each(["shared queue", "independent conversations"])(
+    "keeps simultaneous store inquiries separate on one provider endpoint (%s)",
+    async (mode) => {
+        const separate = mode === "independent conversations";
+        const shops = [
+            {
+                workspace: "north",
+                prompt: "Order 42 at North",
+                status: "shipped",
+                other: "private",
+            },
+            {
+                workspace: "south",
+                prompt: "Order 42 at South",
+                status: "private",
+                other: "shipped",
+            },
+        ];
+        const conversations = shops.map(({ workspace, prompt, status, other }) => {
+            const id = separate ? "lookup" : workspace;
+            const steps: Exchange[] = [
+                { prompt, reply: { name: "lookup_order", id, input: { id: 42 } } },
+                {
+                    result: { id, content: { status } },
+                    forbid: [other, "dispatch-only"],
+                    reply: status,
+                },
+            ];
+            return {
+                matches: (body: Record<string, unknown>) =>
+                    JSON.stringify(body.messages).includes(prompt),
+                steps,
+            };
+        });
+        const [north, south] = conversations.map((c) => c.steps);
+        const model = await assistantModel(
+            separate ? { conversations } : [north![0]!, south![0]!, north![1]!, south![1]!],
+        );
+        const first = Promise.withResolvers<void>();
+        const second = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const lookup = tool({
+            name: "lookup_order",
+            description: "Read order",
+            effect: "read",
+            input: z.object({ id: z.number() }),
+            async run({ id }, ctx) {
+                if (ctx.workspace === "north") {
+                    first.resolve();
+                    await second.promise;
+                } else {
+                    second.resolve();
+                    await release.promise;
+                }
+                const { rows } = await pool.query<{ status: string }>(
+                    `SELECT status FROM ${schema}.orders WHERE workspace=$1 AND id=$2`,
+                    [ctx.workspace, id],
+                );
+                return { ...rows[0]!, internal: "dispatch-only" };
+            },
+            toModel: ({ status }) => ({ status }),
+        });
+        const support = agent({
+            name: "support",
+            model: "fast",
+            instructions: "Check orders",
+            tools: [lookup],
+        });
+        const rt = createRuntime({
+            store: postgres({ pool, schema }),
+            agents: [support],
+            models: { fast: model },
+        });
+        onTestFinished(() => rt.close());
+        const run = ({ workspace, prompt }: (typeof shops)[number]) =>
+            rt.for({ workspace, user: "maya" }).run(support, prompt, { thread: "order-42" });
+        const a = run(shops[0]!);
+        await Promise.race([first.promise, a.result]);
+        const b = run(shops[1]!);
+        await Promise.race([second.promise, b.result]);
+        second.resolve();
+        const result = await a.result;
+        release.resolve();
+        expect([result.text, (await b.result).text]).toEqual(["shipped", "private"]);
+    },
+);
+it("resumes a delegated refund with a new manager, racing approvals and a lost processor response", async () => {
+    const bank = await businessServer(pool, schema);
+    onTestFinished(bank.close);
+    bank.loseNextRefundResponse();
+    const refund = tool({
+        name: "refund",
+        description: "Refund in cents",
+        effect: "pay",
+        retry: true,
+        input: z.object({ amount: z.number().int().positive() }),
+        async run(input, ctx) {
+            return z
+                .object({ amount: z.number(), token: z.string() })
+                .parse(await bank.request("refunds", ctx, input));
+        },
+        toModel: ({ amount }) => ({ amount }),
+    });
+    const finance = agent({
+        name: "finance",
+        instructions: "Handle refunds",
+        tools: [refund],
+        guardrails: { tools: { refund: { approvers: "managers" } } },
+        model: await assistantModel([
+            {
+                prompt: "Refund order 42",
+                reply: { name: "refund", id: "refund_42", input: { amount: 8500 } },
+            },
+            {
+                result: { id: "refund_42", content: { amount: 8500 } },
+                forbid: ["private processor"],
+                reply: "Refunded",
+            },
+        ]),
+    });
+    const desk = agent({
+        name: "desk",
+        instructions: "Handle support",
+        subagents: [finance],
+        model: await assistantModel([
+            {
+                prompt: "Refund 42",
+                reply: { name: "ask_finance", id: "delegate", input: { task: "Refund order 42" } },
+            },
+            { result: { id: "delegate" }, forbid: ["private processor"], reply: "Resolved" },
+        ]),
+    });
+    const open = (manager: string) => {
+        const rt = createRuntime({
+            store: postgres({ pool, schema }),
+            agents: [desk],
+            approvers: async () => [manager],
+        });
+        onTestFinished(() => rt.close());
+        return rt;
+    };
+    const initial = open(reviewer.user);
+    const run = initial.for(requester).run(desk, "Refund 42", { thread: "payments" });
+    const wait = (await run.result).waits[0]!;
+    expect(await initial.for(reviewer).waits.get(wait.id)).toMatchObject({
+        kind: "approval",
+        tool: "refund",
+        input: { amount: 8500 },
+    });
+    await initial.close();
+    const manager = { ...reviewer, user: "pat" };
+    const a = open(manager.user),
+        b = open(manager.user);
+    await expect(a.for(reviewer).approve(wait.id)).rejects.toMatchObject({
+        code: "wait_unavailable",
+    });
+    expect(bank.attempts).toEqual([]);
+    const decisions = await Promise.all([a, b].map((rt) => rt.for(manager).approve(wait.id)));
+    expect(decisions.map((d) => d.status).sort()).toEqual(["already", "approved"]);
+    expect(bank.attempts).toEqual([wait.callId, wait.callId]);
+    expect((await pool.query(`SELECT * FROM ${schema}.refunds`)).rows).toEqual([
+        { workspace: "north", operation: wait.callId, actor: "maya", amount: 8500 },
+    ]);
+    expect((await a.for(requester).runs.get(run.id))?.result?.text).toBe("Resolved");
+    expect(await a.for(requester).usage()).toMatchObject({ input: 32, output: 20 });
+});
+
+it("reschedules a conflicting booking and sends only the approved confirmation to the scoped CRM contact", async () => {
+    const api = await businessServer(pool, schema);
+    onTestFinished(api.close);
+    const contact = tool({
+        name: "contact",
+        description: "Find the customer",
+        effect: "read",
+        input: z.object({ id: z.string() }),
+        async run({ id }, ctx) {
+            return z
+                .object({ email: z.email(), note: z.string() })
+                .parse(await api.request("contacts/" + id, ctx));
+        },
+        toModel: ({ email }) => ({ email }),
+    });
+    const concierge = agent({
+        name: "concierge",
+        instructions: "Find the customer's email",
+        tools: [contact],
+        model: await assistantModel([
+            { prompt: "Customer 42", reply: { name: "contact", id: "crm", input: { id: "42" } } },
+            {
+                result: { id: "crm", content: { email: "maya@example.test" } },
+                forbid: ["staff-only billing note", "other@example.test"],
+                reply: "maya@example.test",
+            },
+        ]),
+    });
+    const book = tool({
+        name: "reserve",
+        description: "Reserve a time",
+        effect: "write",
+        input: z.object({ slot: z.string() }),
+        async run(input, ctx) {
+            return z
+                .object({ booked: z.boolean() })
+                .parse(await api.request("calendar", ctx, input));
+        },
+    });
+    const confirm = tool({
+        name: "confirm",
+        description: "Email confirmation",
+        effect: "send",
+        input: z.object({ recipient: z.email(), slot: z.string() }),
+        async run(input, ctx) {
+            return z.object({ sent: z.boolean() }).parse(await api.request("mail", ctx, input));
+        },
+    });
+    const visit = workflow({
+        name: "visit",
+        input: z.object({ customer: z.string(), slot: z.string() }),
+        async run(ctx, { customer, slot }) {
+            const recipient = await ctx.agent(concierge, "Customer " + customer);
+            if (!(await ctx.tool(book, { slot })).booked) {
+                slot = z
+                    .string()
+                    .parse(await ctx.ask("That time was taken. Which other time works?"));
+                if (!(await ctx.tool(book, { slot })).booked) return { sent: false };
+            }
+            return ctx.tool(confirm, { recipient, slot });
+        },
+    });
+    const open = () => {
+        const rt = createRuntime({
+            scope: requester,
+            store: postgres({ pool, schema }),
+            agents: [concierge],
+            workflows: [visit],
+        });
+        onTestFinished(() => rt.close());
+        return rt;
+    };
+    const first = open();
+    const run = first.run(visit, { customer: "42", slot: "10:00" });
+    const hold = (await run.result).waits[0]!;
+    expect(hold).toMatchObject({ tool: "reserve", input: { slot: "10:00" } });
+    await pool.query(`INSERT INTO ${schema}.calendar VALUES ('north','10:00','lee')`);
+    const question = (await first.approve(hold.id)).result!.waits[0]!;
+    expect(question.kind).toBe("question");
+    await first.close();
+    const next = open();
+    const replacement = (await next.answer(question.id, "11:00")).result!.waits[0]!;
+    expect(replacement).toMatchObject({ tool: "reserve", input: { slot: "11:00" } });
+    const mail = (await next.approve(replacement.id)).result!.waits[0]!;
+    const draft = { slot: "11:00", recipient: "maya@example.test" };
+    expect(mail).toMatchObject({ tool: "confirm", input: draft });
+    expect((await pool.query(`SELECT * FROM ${schema}.mail`)).rows).toEqual([]);
+    await next.approve(mail.id);
+    expect((await next.runs.get(run.id))?.result).toMatchObject({
+        status: "done",
+        output: { sent: true },
+    });
+    expect(
+        (await pool.query(`SELECT actor,slot FROM ${schema}.calendar ORDER BY slot`)).rows,
+    ).toEqual([
+        { actor: "lee", slot: "10:00" },
+        { actor: "maya", slot: "11:00" },
+    ]);
+    expect((await pool.query(`SELECT recipient,slot FROM ${schema}.mail`)).rows).toEqual([draft]);
+});
+
+it("stops reading a slow report, handles an expired session and continues the saved thread", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const report = tool({
+        name: "read_report",
+        description: "Read the account's report",
+        effect: "read",
+        input: z.object({}),
+        async run(_, ctx) {
+            started.resolve();
+            await release.promise;
+            const { rows } = await pool.query<{ status: string }>(
+                `SELECT status FROM ${schema}.orders WHERE workspace=$1 AND id=42`,
+                [ctx.workspace],
+            );
+            return rows[0]!;
+        },
+    });
+    const desk = agent({
+        name: "reporting",
+        instructions: "Report the order status",
+        tools: [report],
+        model: await assistantModel([
+            { prompt: "Read the report", reply: { name: "read_report", id: "report", input: {} } },
+            {
+                result: { id: "report", content: { status: "shipped" } },
+                reply: "Your shipment left today.",
+            },
+            {
+                prompt: "What happened?",
+                forbid: ["unauthorized turn", "private"],
+                check: (b) =>
+                    expect(JSON.stringify(b.messages)).toContain("Your shipment left today."),
+                reply: "**Shipped** today.",
+            },
+        ]),
+    });
+    const rt = createRuntime({
+        agents: [desk],
+        store: postgres({ pool, schema }),
+        channels: [web()],
+    });
+    onTestFinished(() => rt.close());
+    const app = await serveApp();
+    onTestFinished(() => app.close());
+    app.mount(
+        "/chat",
+        handler(rt, "web", {
+            agent: desk,
+            identify: async (req) =>
+                req.headers.get("cookie") === "account=maya" ? requester : null,
+        }),
+    );
+    const { page, button, send, idle } = await openChat(app, { thread: "orders" });
+    const login = () =>
+        page.context().addCookies([{ name: "account", value: "maya", url: app.url }]);
+    await login();
+    const client = rt.for(requester);
+    try {
+        await send("Read the report");
+        await started.promise;
+        await button("Stop").click();
+        await idle();
+    } finally {
+        release.resolve();
+    }
+    await expect
+        .poll(async () => (await client.runs.list({ thread: "web:orders" }))[0]?.status)
+        .toBe("done");
+    expect(await page.getByText("Your shipment left today.", { exact: true }).count()).toBe(0);
+    await page.context().clearCookies();
+    await send("unauthorized turn");
+    await page.getByRole("alert").waitFor();
+    expect(await page.getByRole("alert").innerText()).toBe("Unauthorized");
+    expect(await client.runs.list()).toHaveLength(1);
+    await login();
+    await page.reload();
+    await send("What happened?");
+    await page.getByText("Shipped", { exact: true }).waitFor();
+    await idle();
+    expect((await client.threads.messages("web:orders")).map((m) => m.text)).toEqual([
+        "Read the report",
+        "Your shipment left today.",
+        "What happened?",
+        "**Shipped** today.",
+    ]);
+});
+
+it("lets a customer correct, download and erase their support history while the workspace tracks usage", async () => {
+    const old = "Email receipts to old@example.test";
+    const current = "Email receipts to maya@example.test";
+    const teammate = "Lee's address is lee@example.test";
+    const model = await assistantModel([
+        {
+            prompt: "Send receipt 42",
+            system: current,
+            forbid: [old, teammate],
+            reply: { id: "send", name: "send_receipt", input: { recipient: "maya@example.test" } },
+        },
+        { result: { id: "send", content: "sent" }, reply: "Check your inbox." },
+        {
+            prompt: "Where are my receipts?",
+            system: teammate,
+            forbid: [old, current],
+            reply: "In Lee's inbox.",
+        },
+        {
+            prompt: "What is my address?",
+            forbid: [old, current, teammate, "maya@example.test", "Send receipt 42"],
+            reply: "No address saved.",
+        },
+    ]);
+    const receipts = agent({
+        name: "receipts",
+        model: "support",
+        instructions: "Manage receipts",
+        memory: { memories: "user" },
+        tools: [
+            tool({
+                name: "send_receipt",
+                effect: "send",
+                description: "Email the receipt",
+                input: z.object({ recipient: z.email() }),
+                async run({ recipient }, ctx) {
+                    await pool.query(`INSERT INTO ${schema}.posts VALUES ($1,$2,$3)`, [
+                        ctx.callId,
+                        ctx.user,
+                        recipient,
+                    ]);
+                    return "sent";
+                },
+            }),
+        ],
+    });
+    const open = () => {
+        const rt = createRuntime({
+            agents: [receipts],
+            models: { support: model },
+            store: postgres({ pool, schema }),
+            modelKeys: (provider, s) =>
+                provider === "anthropic" && s.workspace === "north" ? "synthetic-key" : null,
+            authorize: () => true,
+        });
+        onTestFinished(() => rt.close());
+        return rt;
+    };
+    const rt = open();
+    const maya = rt.for(requester),
+        lee = rt.for(reviewer),
+        team = rt.workspace("north");
+    const choices = await maya.models.list({ provider: "anthropic", capability: "tools" });
+    expect(choices.find((m) => m.id === model.id)).toMatchObject({
+        roles: ["support"],
+        available: true,
+    });
+    expect(
+        (await rt.workspace("south").models.list({ provider: "anthropic" })).find(
+            (m) => m.id === model.id,
+        )?.available,
+    ).toBe(false);
+    const pref = await maya.memory.add({ text: old, importance: 1 });
+    await maya.memory.update(pref.id, { text: current });
+    expect(await maya.memory.search({ query: "maya@example.test" })).toMatchObject([
+        { id: pref.id, text: current },
+    ]);
+    await lee.memory.add({ text: teammate, importance: 1 });
+    const policy = await lee.memory.add({ per: "workspace", text: "Keep receipts 30 days" });
+    await expect(
+        maya.memory.update(policy.id, { text: "Delete immediately" }),
+    ).rejects.toMatchObject({ code: "unavailable" });
+    const thread = "billing";
+    const run = maya.run(receipts, "Send receipt 42", { thread });
+    const [wait] = (await run.result).waits;
+    expect(await team.waits.get(wait!.id)).toMatchObject({ tool: "send_receipt", status: "open" });
+    expect(await team.waits.get(wait!.id)).not.toHaveProperty("input");
+    await expect(team.approve(wait!.id)).rejects.toThrow("not yours");
+    await expect(maya.erase()).rejects.toMatchObject({ code: "conflict" });
+    expect((await pool.query(`SELECT * FROM ${schema}.posts`)).rows).toEqual([]);
+    await maya.approve(wait!.id, { remember: true });
+    await lee.run(receipts, "Where are my receipts?", { thread }).result;
+    expect(await team.runs.get(run.id)).toMatchObject({ user: "maya", status: "done" });
+    expect(await team.runs.get(run.id)).not.toHaveProperty("result");
+    expect(await team.runs.events(run.id)).toEqual([]);
+    expect(await team.threads.list()).toEqual([]);
+    expect(await team.usage({ agent: "receipts" })).toMatchObject({ input: 24, output: 15 });
+    expect(await maya.usage({ agent: "receipts" })).toMatchObject({ input: 16, output: 10 });
+    await rt.close();
+
+    const restored = open();
+    const owner = restored.for(requester);
+    const archive = await owner.export();
+    expect(archive).toMatchObject({
+        scope: requester,
+        memory: [{ text: current }],
+        runs: [{ id: run.id, status: "done" }],
+        threads: [
+            { id: thread, messages: [{ text: "Send receipt 42" }, { text: "Check your inbox." }] },
+        ],
+    });
+    expect(archive.grants).toHaveLength(1);
+    expect(JSON.stringify(archive)).not.toMatch(
+        /lee@example|Keep receipts|old@example|synthetic-key/,
+    );
+    await owner.erase();
+    expect(await owner.export()).toEqual({
+        scope: requester,
+        memory: [],
+        threads: [],
+        grants: [],
+        schedules: [],
+        runs: [],
+    });
+    expect((await restored.for(reviewer).threads.messages(thread)).map((m) => m.text)).toEqual([
+        "Where are my receipts?",
+        "In Lee's inbox.",
+    ]);
+    expect((await pool.query(`SELECT actor,body FROM ${schema}.posts`)).rows).toEqual([
+        { actor: "maya", body: "maya@example.test" },
+    ]);
+    expect((await owner.run(receipts, "What is my address?", { thread }).result).text).toBe(
+        "No address saved.",
+    );
 });

@@ -107,7 +107,7 @@ An agent's `subagents` appear to the model as tools named `ask_<name>`, with inp
 `handoffs: [writer, person("support-team")]` adds a `handoff` tool, offered in a top-level run in a thread, with input `{ to, note }`: `to` names one target.
 
 - To an agent: the run finishes with `done`, a `handoff { to, note }` event is emitted, the note is added to the thread, and the thread's holder becomes that agent. The next run started in the thread by agent name goes to it.
-- To a person or team: the same event and note, and the thread is marked as handed off. The product decides how to notify people (a Slack mention, an email). Channels then record messages in that thread without starting a run.
+- To a person or team: the same event and note, and the thread is marked as handed off. The product decides how to notify people (a Slack mention, an email). Channels record incoming messages and widget presses until the host calls `await client.threads.resume(threadId)`. Messages queued behind the transfer stay in history. They do not trigger another model call.
 
 ## Typed output
 

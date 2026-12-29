@@ -122,7 +122,7 @@ The same pipeline is used for model calls, subagent calls and calls from workflo
 
 ## Grants
 
-Approving with `remember: true` stores a grant: this speaker, this agent, this thread, this tool, this effect and exactly this input. A later call runs without asking only when its validated input is deep-equal to the granted one. Grants live in the store, can be listed and revoked (`client.grants.list()` and `client.grants.delete(id)`), and expire after the policy's `grantsExpire` (default 30 days).
+Approving with `remember: true` stores a grant: this speaker, this agent, this thread, this tool, its connection name, this effect and exactly this input. Changing the connection name requires fresh approval for a reviewed call. Credentials stay with the host. If a connection can switch accounts, use a distinct connection name or include the account in the validated input. A later call runs without asking only when its validated input is deep-equal to the granted one. Grants live in the store, can be listed and revoked (`client.grants.list()` and `client.grants.delete(id)`), and expire after the policy's `grantsExpire` (default 30 days).
 
 A grant is only stored or used when the tool's level is a plain level rather than a rule, so never for a tool with `askAbove` caps or an `approvers` label. It's also never used for an effect in `policy.ask`, a call a hook asked about, a shared-memory `add_memory`, a subagent's call, a workflow's call, a run with `context`, or a run without a person.
 

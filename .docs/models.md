@@ -130,6 +130,8 @@ What the runtime does with each outcome:
 - A `ModelError` with `retryable` is retried twice on the same model, after 0.5 s and 1 s, or after its `retryAfter` when that is longer, up to 30 seconds. Then, or for any other error, the next model takes over for the rest of the run. A `context_window` or `model_refused` error isn't retried; it moves to the next model, since a fallback may have a larger window. With no model left, those two end the run as the matching stop would.
 - Each retry or switch emits an `error` event with `willRetry: true` and the error's code. Drop the text streamed since the last `step` event.
 
+A paused run remembers its active provider and model by ID. You can reorder the fallback list or remove an earlier provider. If the active model disappears, the run fails with `replay_mismatch` before executing a pending tool call.
+
 ## Usage and cost
 
 Every provider reports usage with the same meanings: `input` counts prompt tokens neither read from nor written to the cache, `output` every output token with thinking included, and `reasoning` the thinking part of `output` when the provider reports it. OpenAI's and Gemini's input counts include cached tokens, and the adapters subtract them.

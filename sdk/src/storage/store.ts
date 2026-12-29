@@ -40,6 +40,7 @@ type WaitBase = {
 };
 export type ApprovalWait = WaitBase & {
     kind: "approval";
+    connection?: string;
     // A reviewer label that `approvers` resolves; without it only the asker answers.
     approvers?: string;
     // Set when the approval reviews a tool's output or the agent's reply, not a call.
@@ -164,6 +165,7 @@ export type RunRecord = {
     schedule?: string;
     reviewed?: { callId: string; shown: unknown };
     recalled?: { author: string; text: string }[];
+    history?: { run: RunId; message: number; block: number }[];
     handoff?: Handoff;
     reply?: Result["status"];
     replyCode?: ErrorCode;
@@ -182,6 +184,7 @@ export type RunRecord = {
     queued?: { version: number; at: string };
     context?: unknown;
     created: string;
+    modelId?: string;
     state: State;
     workflow?: Journal;
     // The sequence number of the last event this run recorded, 0 before the first. Events
@@ -310,6 +313,7 @@ export interface Store {
     // Replaces stored events of a run, for erasure.
     redact(scope: Actor, run: string, events: RunEvent[]): Promise<void>;
     // Threads belong to a person (private) or to the workspace's user "" (shared).
+    resumeThread?(owner: Actor, id: string, team: string): Promise<boolean>;
     thread(owner: Actor, id: string): Promise<ThreadInfo | undefined>;
     threads(owner: Actor): Promise<ThreadInfo[]>;
     // Creates a channel's thread with its home, adding `scope.user` as a participant, or returns
@@ -371,6 +375,14 @@ export const statusOf = (r: RunRecord): RunStatus => r.result?.status ?? "runnin
 export const unfinishedStatus = (s: RunStatus) => s === "running" || s === "waiting";
 export const openWaits = (r: Pick<RunRecord, "waits">) =>
     r.waits.filter((w) => w.status === "open");
+export function totals(r: RunRecord) {
+    let { usage, cost } = r.state;
+    for (let child = r.child; child; child = child.child) {
+        usage = addUsage(usage, child.state.usage);
+        cost += child.state.cost;
+    }
+    return { usage, cost };
+}
 export function rowOf(r: RunRecord): RunRow {
     return {
         id: r.id,
@@ -380,8 +392,7 @@ export function rowOf(r: RunRecord): RunRow {
         created: r.created,
         status: statusOf(r),
         ...(r.result ? { result: r.result } : {}),
-        usage: r.state.usage,
-        cost: r.state.cost,
+        ...totals(r),
     };
 }
 export function pageSize(limit: number | undefined, fallback: number, max: number) {
@@ -525,8 +536,9 @@ export function memoryStore(): Store {
                     (filter.to && Date.parse(r.created) >= Date.parse(filter.to))
                 )
                     continue;
-                usage = addUsage(usage, r.state.usage);
-                cost += r.state.cost;
+                const spent = totals(r);
+                usage = addUsage(usage, spent.usage);
+                cost += spent.cost;
             }
             return { ...usage, cost };
         },
@@ -708,6 +720,12 @@ export function memoryStore(): Store {
             const stored = log.get(run);
             if (!r || !stored || !sameScope(scope, r.scope)) return;
             const changed = new Map(toJson(events, "Run events").map((e) => [e.seq, e]));
+            for (const event of changed.values()) {
+                if (event.type !== "wait" || event.wait.review !== "output") continue;
+                const row = settledWaits.get(event.wait.id);
+                if (row?.wait.run === run && row.wait.status === event.wait.status)
+                    row.wait.input = copy(event.wait.input);
+            }
             if (r.thread) {
                 const owner = r.audience === "shared" ? shared(scope.workspace) : scope;
                 const reply = threads
@@ -728,6 +746,12 @@ export function memoryStore(): Store {
                 stored.map((e) => changed.get(e.seq) ?? e),
             );
         },
+        async resumeThread(owner, id, team) {
+            const info = threads.get(threadKey(owner, id))?.info;
+            if (!info || info.handedOff !== team) return false;
+            delete info.handedOff;
+            return true;
+        },
         async thread(owner, id) {
             const t = threads.get(threadKey(owner, id));
             return t && copy(t.info);
@@ -740,10 +764,10 @@ export function memoryStore(): Store {
         },
         async open(scope, id, audience, home) {
             const owner = audience === "shared" ? shared(scope.workspace) : scope;
-            for (const o of [scope, shared(scope.workspace)]) {
-                const t = threads.get(threadKey(o, id));
-                if (t && t.info.audience !== audience) throw audienceFixed();
-            }
+            const previous =
+                threads.get(threadKey(scope, id)) ??
+                threads.get(threadKey(shared(scope.workspace), id));
+            if (previous && previous.info.audience !== audience) throw audienceFixed();
             const k = threadKey(owner, id);
             const t = threads.get(k) ?? { info: { id, audience, participants: [] }, messages: [] };
             threads.set(k, t);
@@ -756,10 +780,10 @@ export function memoryStore(): Store {
         },
         async append(scope, id, audience, message, handoff, previousId) {
             const owner = audience === "shared" ? shared(scope.workspace) : scope;
-            for (const o of [scope, shared(scope.workspace)]) {
-                const t = threads.get(threadKey(o, id));
-                if (t && t.info.audience !== audience) throw audienceFixed();
-            }
+            const previous =
+                threads.get(threadKey(scope, id)) ??
+                threads.get(threadKey(shared(scope.workspace), id));
+            if (previous && previous.info.audience !== audience) throw audienceFixed();
             const entry = toJson(message, "Thread message");
             const k = threadKey(owner, id);
             const t = threads.get(k) ?? {

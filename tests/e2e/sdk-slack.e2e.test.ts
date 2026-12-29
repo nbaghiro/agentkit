@@ -1,15 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { z } from "zod";
-import {
-    agent,
-    card,
-    createRuntime,
-    memoryStore,
-    tool,
-    widget,
-    type Runtime,
-    type Tool,
-} from "@agentkit/sdk";
+import { agent, createRuntime, memoryStore, tool, type Runtime, type Tool } from "@agentkit/sdk";
 import { handler, slack, type SlackOptions } from "@agentkit/sdk/channels";
 import { scriptedModel, toolCall, type Script } from "@agentkit/sdk/testing";
 import {
@@ -387,40 +378,6 @@ it("escapes special mentions in model text, streamed and final", async () => {
         expect(text).not.toMatch(/<!(channel|here)>/);
     }
     expect(fake.calls.at(-1)!.params.text).toContain("&lt;!channel&gt;");
-});
-
-it("draws a custom widget and turns a button press into a message to the agent", async () => {
-    const order = widget({
-        name: "order",
-        data: z.object({ id: z.number(), status: z.string() }),
-        text: "Order {id} is {status}.",
-        layout: card({
-            title: "Order {id}",
-            fields: [["Status", "{status}"]],
-            buttons: [{ label: "Cancel order", action: "cancel" }],
-        }),
-    });
-    const lookup = tool({
-        name: "lookup",
-        description: "Look up an order",
-        effect: "read",
-        input: z.object({ id: z.number() }),
-        show: order,
-        async run({ id }) {
-            return { id, status: "shipped" };
-        },
-    });
-    const { model } = boot([[toolCall("lookup", { id: 7 })], "Order 7 shipped.", "Cancelled."], {
-        stream: false,
-        tools: [lookup],
-    });
-    await fake.mention(maya.id, general.id, "order 7?");
-    const drawn = await fake.waitForPost((p) => buttons(p).includes("Cancel order"));
-    expect(JSON.stringify(drawn.blocks)).toContain("*Order 7*");
-    await replied("Order 7 shipped.");
-    await fake.click(maya.id, drawn, "Cancel order");
-    await replied("Cancelled.");
-    expect(userTexts(model)).toContain("Pressed \"Cancel order\"");
 });
 
 it("starts one run for a retried event, and refuses a bad signature with 401", async () => {

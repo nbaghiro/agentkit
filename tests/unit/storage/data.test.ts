@@ -136,6 +136,90 @@ it.each(["same words", "clipped", "interrupted"])(
         await runtime.close();
     },
 );
+it("erases clipped thread search results without changing an unrelated tool with a reused provider id", async () => {
+    const store = memoryStore();
+    const external = { author: scope.user, role: "user", text: "Vendor contact" };
+    const model = scriptedModel([
+        [toolCall("search_thread", { query: "handover" }, "lookup")],
+        [toolCall("directory", {}, "lookup")],
+        "Done",
+    ]);
+    const assistant = agent({
+        ...storeAgent,
+        model,
+        memory: { history: { recent: 1, search: true } },
+        tools: [
+            tool({
+                name: "directory",
+                description: "Read the vendor directory",
+                input: z.object({}),
+                effect: "read",
+                async run() {
+                    return [external];
+                },
+            }),
+        ],
+    });
+    const runtime = createRuntime({
+        store,
+        agents: [assistant],
+        authorize: () => true,
+        tracePrompts: true,
+    });
+    try {
+        const author = runtime.for(scope),
+            reader = runtime.for(other);
+        await author.threads.add("desk", {
+            text: "Private handover " + "x".repeat(34000),
+            audience: "shared",
+        });
+        await reader.threads.add("desk", { text: "Hello" });
+        const run = reader.run(assistant, "Review", { thread: "desk", audience: "shared" });
+        expect((await run.result).status).toBe("done");
+        expect(JSON.stringify(await reader.runs.events(run.id))).toContain("Private handover");
+        await author.erase();
+        const record = await store.get(other, run.id);
+        const events = await reader.runs.events(run.id);
+        expect(JSON.stringify([record, events])).not.toContain("Private handover");
+        const results = record?.state.messages
+            .flatMap((m) => m.content)
+            .filter((b) => b.type === "tool_result");
+        expect(results?.map((b) => b.content)).toEqual(["[erased]", JSON.stringify([external])]);
+    } finally {
+        await runtime.close();
+    }
+});
+
+it("keeps another author's workspace memory when an account matches the workspace name", async () => {
+    const store = memoryStore();
+    const bot = agent({
+        ...storeAgent,
+        model: scriptedModel(["noted"]),
+        memory: { memories: "workspace" },
+    });
+    const runtime = createRuntime({
+        store,
+        agents: [bot],
+        authorize: () => true,
+        tracePrompts: true,
+    });
+    try {
+        const note = await runtime
+            .for(scope)
+            .memory.add({ text: "Office hours", per: "workspace", importance: 1 });
+        const client = runtime.for(other);
+        const run = client.run(bot, "When are we open?");
+        await run.result;
+        const before = await client.runs.events(run.id);
+        expect(JSON.stringify(before)).toContain(note.text);
+        await runtime.for({ workspace: scope.workspace, user: scope.workspace }).erase();
+        expect(await client.runs.events(run.id)).toEqual(before);
+        expect(await client.memory.list()).toEqual([note]);
+    } finally {
+        await runtime.close();
+    }
+});
+
 it("remembers only matching inputs and checks current policy before reuse", async () => {
     const store = memoryStore();
     const send = [toolCall("post", { id: 42 })];
@@ -279,3 +363,45 @@ it("rechecks shared write access after a wait and restricts direct entry points"
     expect((await sdk.approve(wait.id)).result?.status).toBe("failed");
     expect((await sdk.runs.events(wait.run)).some((e) => e.type === "result")).toBe(false);
 });
+it.each(["current", "older"])(
+    "erases only the matching copy of identical assistant replies in a %s snapshot",
+    async (version) => {
+        const store = memoryStore();
+        const a = agent({
+            ...storeAgent,
+            model: scriptedModel(["Same answer", "Same answer", "Summary"]),
+        });
+        const rt = createRuntime({ store, agents: [a], authorize: () => true, tracePrompts: true });
+        const room = { thread: "billing", audience: "shared" } as const;
+        try {
+            await rt.for(scope).run(a, "First request", room).result;
+            await rt.for(other).run(a, "Second request", room).result;
+            const run = rt.for(other).run(a, "Summarize", room);
+            await run.result;
+            if (version === "older") {
+                const snapshot = (await store.get(other, run.id))!;
+                delete snapshot.history;
+                expect(await store.save(snapshot)).toBe(true);
+            }
+            await rt.for(scope).erase();
+            const state = (await store.get(other, run.id))!.state;
+            const prompt = (await rt.for(other).runs.events(run.id)).find(
+                (e) => e.type === "prompt",
+            );
+            const replies = [
+                { type: "text", text: "[erased]" },
+                { type: "text", text: "Same answer" },
+            ];
+            for (const messages of [state.messages, prompt?.messages]) {
+                expect(
+                    messages
+                        ?.filter((m) => m.role === "assistant")
+                        .flatMap((m) => m.content)
+                        .slice(0, 2),
+                ).toEqual(replies);
+            }
+        } finally {
+            await rt.close();
+        }
+    },
+);

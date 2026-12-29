@@ -3,9 +3,9 @@
  * copies this file there and runs it, so every import resolves through the published exports.
  */
 import { modelServer } from "../support/model-server.ts";
-import { agent, createRuntime } from "@agentkit/sdk";
+import { agent, createRuntime, person } from "@agentkit/sdk";
 import { handler } from "@agentkit/sdk/channels";
-import { scriptedModel } from "@agentkit/sdk/testing";
+import { scriptedModel, toolCall } from "@agentkit/sdk/testing";
 
 function check(condition: boolean, what: string): void {
     if (!condition) {
@@ -16,7 +16,13 @@ function check(condition: boolean, what: string): void {
 const helper = agent({
     name: "helper",
     instructions: "Be brief.",
-    model: scriptedModel(["first", "second"]),
+    handoffs: [person("support")],
+    model: scriptedModel([
+        "first",
+        "second",
+        [toolCall("handoff", { to: "support", note: "Needs a person" })],
+        "back",
+    ]),
 });
 const scope = { workspace: "example", user: "maya" };
 const shared = createRuntime({ agents: [helper] });
@@ -33,6 +39,14 @@ const [run] = await client.runs.list();
 check(run !== undefined, "run list");
 const replay = await chat(new Request(`http://localhost/events?run=${run?.id ?? ""}`));
 check((await replay.text()).includes("first"), "replay");
+
+await client.run(helper, "Please transfer", { thread: "case" }).result;
+check((await client.threads.get("case"))?.handedOff === "support", "human handoff");
+check(await client.threads.resume("case"), "resume human handoff");
+check(
+    (await client.run(helper, "Hello again", { thread: "case" }).result).text === "back",
+    "assistant resumed",
+);
 
 // A model named by id loads its adapter from the package on first use.
 const api = await modelServer(

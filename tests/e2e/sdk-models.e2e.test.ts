@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { postgres } from "@agentkit/sdk/postgres";
 import { readFileSync } from "node:fs";
 import { expect, it, onTestFinished } from "vitest";
 import { z } from "zod";
-import { agent, createRuntime, tool } from "@agentkit/sdk";
+import { agent, createRuntime, memoryStore, tool, type ModelProvider } from "@agentkit/sdk";
 import { anthropic } from "@agentkit/sdk/anthropic";
 import { google } from "@agentkit/sdk/google";
 import { openai } from "@agentkit/sdk/openai";
@@ -49,9 +52,10 @@ const call = { id: "call_42", name: "locate", input: { box: 42 } };
 const instructions = "Use the inventory tool";
 const ask = { prompt: query, system: instructions, tools: ["locate"], reply: call };
 const answer = "Montréal • shelf 7";
+const privateNote = "Invoice \\north\\42\nOwner \"Maya\"";
 const found = {
     result: { id: call.id, content: { location: answer } },
-    forbid: ["staffOnly"],
+    forbid: ["staffOnly", privateNote],
     reply: answer,
 };
 
@@ -90,9 +94,89 @@ for (const name of Object.keys(adapters) as Provider[]) {
         expect(text.join("")).toBe(answer);
         expect(reads).toEqual([42]);
     });
-}
 
-for (const name of ["anthropic", "openai", "google", "compatible"] as const) {
+    it(name + " posts a corrected shipment once after review and restart", async () => {
+        const body = "Box 42 ships on Tuesday";
+        const api = await endpoint(name, [
+            {
+                prompt: "Notify the buyer",
+                reply: {
+                    id: "notify_42",
+                    name: "notify",
+                    input: { body: "Box 42 ships on Monday" },
+                },
+            },
+            {
+                result: { id: "notify_42", content: { sent: body } },
+                forbid: ["internal-receipt"],
+                reply: "Buyer notified.",
+            },
+        ]);
+        const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+        const schema = "sdk_" + randomUUID().replaceAll("-", "");
+        const store = postgres({ pool, schema });
+        const assistant = agent({
+            name: "dispatch",
+            instructions: "Notify the buyer",
+            model: api.model,
+            guardrails: { tools: { notify: { approvers: "shipping" } } },
+            tools: [
+                tool({
+                    name: "notify",
+                    description: "Send shipment update",
+                    effect: "send",
+                    input: z.object({ body: z.string().trim() }),
+                    async run({ body }, ctx) {
+                        await pool.query(`INSERT INTO ${schema}.notifications VALUES ($1,$2)`, [
+                            ctx.user,
+                            body,
+                        ]);
+                        return { sent: body, receipt: "internal-receipt" };
+                    },
+                    toModel: ({ sent }) => ({ sent }),
+                }),
+            ],
+        });
+        const open = () =>
+            createRuntime({ agents: [assistant], store, approvers: async () => ["lee"] });
+        const first = open();
+        const reviewer = { ...scope, user: "lee" };
+        try {
+            await store.migrate();
+            await pool.query(`CREATE TABLE ${schema}.notifications(actor text,body text)`);
+            const run = first.for(scope).run(assistant, "Notify the buyer");
+            const [draft] = (await run.result).waits;
+            await first.for(reviewer).approve(draft!.id, { edits: { body: " " + body + " " } });
+            const [corrected] = await first.for(reviewer).waits.list();
+            expect(corrected?.input).toEqual({ body });
+            expect(corrected?.id).not.toBe(draft!.id);
+            expect((await pool.query(`SELECT * FROM ${schema}.notifications`)).rows).toEqual([]);
+            await first.close();
+            const next = open();
+            try {
+                const review = next.for(reviewer);
+                expect((await review.approve(draft!.id)).status).toBe("already");
+                const decisions = await Promise.all([
+                    review.approve(corrected!.id),
+                    review.approve(corrected!.id),
+                ]);
+                expect(decisions.map((d) => d.status).sort()).toEqual(["already", "approved"]);
+                expect((await next.for(scope).runs.get(run.id))?.result?.text).toBe(
+                    "Buyer notified.",
+                );
+                expect((await pool.query(`SELECT * FROM ${schema}.notifications`)).rows).toEqual([
+                    { actor: scope.user, body },
+                ]);
+            } finally {
+                await next.close();
+            }
+        } finally {
+            await first.close();
+            await store.close();
+            await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+            await pool.end();
+        }
+    });
     it(
         name + " retries an overloaded model and never repeats a tool on interrupted completion",
         async () => {
@@ -204,6 +288,7 @@ for (const [problem, reason] of [
     ["wrong ID", "Wrong tool result ID"],
     ["empty status", "Tool result"],
     ["leaked note", "Private field"],
+    ["escaped note", "Private field"],
     ["unknown tool", "Undeclared tool"],
     ["extra request", "Unexpected extra model call"],
 ] as const) {
@@ -224,6 +309,9 @@ for (const [problem, reason] of [
                                     ? {}
                                     : {
                                           location: answer,
+                                          ...(problem === "escaped note"
+                                              ? { memo: privateNote }
+                                              : {}),
                                           ...(problem === "leaked note"
                                               ? { staffOnly: "gate" }
                                               : {}),
@@ -384,3 +472,50 @@ it("does not silently pass an incomplete conversation", async () => {
     const api = await modelServer("responses", modelName, [ask]);
     await expect(api.close()).rejects.toThrow("unused exchanges");
 });
+
+it.each([true, false])(
+    "resumes a reviewed shipment after redeploy (active model retained: %s)",
+    async (retained) => {
+        const first = await endpoint("openai", [{ prompt: "Ship box 42", reply: { status: 403 } }]);
+        const fallback = await endpoint("compatible", [
+            { prompt: "Ship box 42", reply: { id: "ship_42", name: "ship", input: { box: 42 } } },
+            ...(retained ? [{ result: { id: "ship_42", content: "sent" }, reply: "Shipped" }] : []),
+        ]);
+        const shipments: number[] = [];
+        const ship = tool({
+            name: "ship",
+            description: "Ship a box",
+            effect: "send",
+            input: z.object({ box: z.number() }),
+            async run({ box }) {
+                shipments.push(box);
+                return "sent";
+            },
+        });
+        const store = memoryStore();
+        const open = (model: ModelProvider | [ModelProvider, ModelProvider]) => {
+            const worker = agent({
+                name: "warehouse",
+                model,
+                instructions: "Handle shipments",
+                tools: [ship],
+            });
+            const runtime = createRuntime({ agents: [worker], scope, store });
+            onTestFinished(() => runtime.close());
+            return runtime;
+        };
+        const initial = open([first.model, fallback.model]);
+        const [wait] = (await initial.run("warehouse", "Ship box 42").result).waits;
+        expect(wait?.tool).toBe("ship");
+        await initial.close();
+        const next = open(retained ? fallback.model : first.model);
+        const { result } = await next.approve(wait!.id);
+        expect(shipments).toEqual(retained ? [42] : []);
+        expect((await next.runs.get(wait!.run))?.result).toEqual(result);
+        expect(result).toMatchObject(
+            retained
+                ? { status: "done", text: "Shipped" }
+                : { status: "failed", code: "replay_mismatch" },
+        );
+    },
+);

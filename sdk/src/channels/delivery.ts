@@ -181,7 +181,7 @@ async function sendTo(
         ...("agent" in item ? { agent: item.agent } : {}),
         ...drawn,
     };
-    const out = await optedOut(shared, scope, dest.channel);
+    const out = () => optedOut(shared, scope, dest.channel);
     const warn = (text: string, data: Record<string, unknown>) => log(shared, "warn", text, data);
     if (item.type === "notice") {
         await post(dest, message, { scope, signal, optedOut: out, retry }, undefined, warn);

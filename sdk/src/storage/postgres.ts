@@ -16,6 +16,7 @@ import {
     pageSize,
     settled,
     statusOf,
+    totals,
     type Memory,
     type Notice,
     type WaitRow,
@@ -590,6 +591,7 @@ export function postgres({
             return rows.map(runRow);
         },
         async save(r, events = [], deliver) {
+            const spent = totals(r);
             const record = jsonText({ ...r, version: r.version + 1 }, "Run record");
             const added = events.map((e) => jsonText(e, "Run event"));
             const meta = JSON.stringify({
@@ -604,8 +606,8 @@ export function postgres({
                 r.scope.user,
                 statusOf(r),
                 r.result ? jsonText(r.result, "Run result") : null,
-                JSON.stringify(r.state.usage),
-                r.state.cost,
+                JSON.stringify(spent.usage),
+                spent.cost,
                 meta,
                 record,
             ];
@@ -890,6 +892,12 @@ export function postgres({
                     FROM unnest($2::int[], $3::jsonb[]) AS v(seq,data), ${t.runs} r
                     WHERE e.run=$1 AND e.seq=v.seq AND r.id=e.run AND r.workspace=$4 AND r.actor=$5
                     RETURNING e.data, r.thread, r.actor
+                ), reviews AS (
+                    UPDATE ${t.waits} w SET data=jsonb_set(w.data,'{input}',c.data->'wait'->'input')
+                    FROM changed c
+                    WHERE w.run=$1 AND w.id::text=c.data->'wait'->>'id'
+                        AND c.data->>'type'='wait' AND c.data->'wait'->>'review'='output'
+                        AND w.data->>'status'=c.data->'wait'->>'status' AND w.data->>'status'<>'open'
                 )
                 UPDATE ${t.messages} m SET body=c.data->'result'->>'text' FROM changed c
                 WHERE m.workspace=$4 AND m.owner IN ('',c.actor) AND m.thread=c.thread
@@ -903,6 +911,13 @@ export function postgres({
                     scope.user,
                 ],
             );
+        },
+        async resumeThread(owner, id, team) {
+            const result = await query(
+                `UPDATE ${t.threads} SET handed_off=NULL WHERE workspace=$1 AND owner=$2 AND id=$3 AND handed_off=$4 RETURNING id`,
+                [owner.workspace, owner.user, id, team],
+            );
+            return result.rows.length === 1;
         },
         async thread(owner, id) {
             const { rows } = await query<ThreadColumns>(
@@ -929,10 +944,11 @@ export function postgres({
                 ]);
                 const existing = await c.query<{ audience: string }>(
                     `SELECT audience FROM ${t.threads}
-                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')`,
+                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')
+                    ORDER BY (owner=$3) DESC LIMIT 1`,
                     [scope.workspace, id, scope.user],
                 );
-                if (existing.rows.some((row) => row.audience !== audience))
+                if (existing.rows[0] && existing.rows[0].audience !== audience)
                     throw new AgentkitError("invalid_input", "Thread audience is fixed");
                 const { rows } = await c.query<ThreadColumns>(
                     `INSERT INTO ${t.threads} AS t (workspace,owner,id,audience,participants,channel,place)
@@ -964,16 +980,16 @@ export function postgres({
             const kind = handoff ? (handoff.person ? "person" : "agent") : null;
             await ready();
             return transaction(async (c) => {
-                // Serialises first messages to one thread id, so it never gets both audiences.
                 await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
                     JSON.stringify([schema, "thread", scope.workspace, id]),
                 ]);
                 const existing = await c.query<{ audience: string }>(
                     `SELECT audience FROM ${t.threads}
-                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')`,
+                    WHERE workspace=$1 AND id=$2 AND owner IN ($3,'')
+                    ORDER BY (owner=$3) DESC LIMIT 1`,
                     [scope.workspace, id, scope.user],
                 );
-                if (existing.rows.some((row) => row.audience !== audience))
+                if (existing.rows[0] && existing.rows[0].audience !== audience)
                     throw new AgentkitError("invalid_input", "Thread audience is fixed");
                 await c.query(
                     `INSERT INTO ${t.threads} AS t (workspace,owner,id,audience,participants,holder,handed_off)

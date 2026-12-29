@@ -35,6 +35,24 @@ const stores: [string, () => Store][] = [
 ];
 const text = z.string();
 
+it("checks the stored size of a workflow input before starting a run", async () => {
+    const report = workflow({
+        name: "report",
+        input: z.object({ title: z.string() }),
+        async run(_, input) {
+            return input.title;
+        },
+    });
+    const maxInput = JSON.stringify({ title: "Daily" }).length;
+    const sdk = createRuntime({ scope, workflows: [report], maxInput });
+    try {
+        expect(() => sdk.run(report, { title: "Weekly" })).toThrow(/maxInput/);
+        expect(await sdk.runs.list()).toEqual([]);
+        expect((await sdk.run(report, { title: "Daily" }).result).output).toBe("Daily");
+    } finally {
+        await sdk.close();
+    }
+});
 type Dispatch = Parameters<Durable["bind"]>[1];
 // Runs jobs in-process through the entry points a durable driver uses.
 function fakeDurable(submit?: () => void) {

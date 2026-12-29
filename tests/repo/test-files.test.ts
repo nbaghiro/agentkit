@@ -53,6 +53,12 @@ it("runs the repository, SDK and installed consumer checks locally and in CI", (
     expect(scripts.verify).toContain("AGENTKIT_CHECK_PACKED_POSTGRES=1 pnpm pack:sdk");
     expect(scripts.test).toBe("pnpm test:repo && pnpm test:sdk");
     expect(scripts["test:repo"]).toContain("--project repo");
-    expect(scripts["test:sdk"]).toContain("--project unit --project e2e --coverage");
+    expect(scripts["test:sdk"]).toBe("sh scripts/test-sdk.sh");
+    const sdk = readFileSync("scripts/test-sdk.sh", "utf8");
+    expect(sdk).toContain("--project unit --coverage");
+    expect(sdk).toContain("--project e2e --coverage");
+    expect(sdk).toContain("--merge-reports");
+    expect(sdk).toContain("--coverage.thresholds.lines=73");
+    expect(sdk).toContain("--coverage.thresholds.branches=63");
     expect(config.test.coverage.thresholds.lines).toBeGreaterThanOrEqual(90);
 });

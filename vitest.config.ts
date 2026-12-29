@@ -51,7 +51,7 @@ export default {
             provider: "v8",
             include: ["sdk/src/**/*.{ts,tsx}"],
             exclude: ["**/*-cli.ts"],
-            thresholds: { lines: 90 },
+            thresholds: { lines: 92, branches: 85 },
             reporter: ["text-summary", "html"],
             reportsDirectory: "node_modules/.cache/sdk-coverage",
         },

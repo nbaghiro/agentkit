@@ -4,12 +4,19 @@ import { afterAll, afterEach, beforeAll, beforeEach, onTestFinished, expect, it 
 import { z } from "zod";
 import {
     agent,
+    memoryStore,
+    person,
+    card,
+    widget,
     createRuntime,
     tool,
     type Agent,
     type Runtime,
     type RuntimeConfig,
+    type Tool,
 } from "@agentkit/sdk";
+import { createChatSession } from "@agentkit/sdk/react";
+import { openChat } from "../support/browser.ts";
 import { channel, handler, linq, optedOut, slack, web } from "@agentkit/sdk/channels";
 import { postgres } from "@agentkit/sdk/postgres";
 import { anthropic } from "@agentkit/sdk/anthropic";
@@ -41,6 +48,9 @@ const runtimes: Runtime[] = [];
 
 beforeAll(async () => {
     await store.migrate();
+    await pool.query(
+        `CREATE TABLE ${schema}.orders (actor text, id int, status text, changes int DEFAULT 0)`,
+    );
     app = await serveApp();
     linqFake = await FakeLinqServer.start({ webhookUrl: app.url + "/linq" });
     slackFake = await FakeSlackServer.start();
@@ -125,7 +135,7 @@ async function page(text: string) {
     });
 }
 
-async function boot(steps: Exchange[], extra: Partial<RuntimeConfig> = {}) {
+async function boot(steps: Exchange[], extra: Partial<RuntimeConfig> = {}, tools?: Tool[]) {
     const name = "claude-sonnet-5-5";
     const api = await modelServer("anthropic", name, steps);
     onTestFinished(api.close);
@@ -134,7 +144,7 @@ async function boot(steps: Exchange[], extra: Partial<RuntimeConfig> = {}) {
         name: "helper",
         instructions: "Help.",
         model,
-        tools: [
+        tools: tools ?? [
             tool({
                 name: "post_update",
                 description: "Post once approved",
@@ -391,4 +401,406 @@ it("keeps a durable run's Slack approval across a restart and finishes it on Tem
                 .toContain("Approved.");
         },
     );
+});
+
+it("checks consent again when STOP arrives while a reply is awaiting beforeSend", async () => {
+    paged.length = 0;
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const { runtime } = await boot(
+        [
+            { prompt: "status", reply: "Private update" },
+            { prompt: "check again", reply: "Fresh update" },
+        ],
+        {
+            async beforeSend() {
+                ready.resolve();
+                await resume.promise;
+                return "send" as const;
+            },
+        },
+    );
+    try {
+        await page("status");
+        await ready.promise;
+        await page("halt");
+        expect(await optedOut(runtime, maya, "pager")).toBe(true);
+    } finally {
+        resume.resolve();
+    }
+    await expect
+        .poll(
+            async () =>
+                (await pool.query<{ dead: boolean }>(`SELECT dead FROM "${schema}".sdk_outbox`))
+                    .rows,
+        )
+        .toEqual([{ dead: true }]);
+    expect(paged.map((m) => m.notice)).toEqual([true]);
+    await page("resume");
+    await page("check again");
+    await expect
+        .poll(() => paged.filter((m) => !m.notice).map((m) => m.text))
+        .toEqual(["Fresh update"]);
+});
+
+it("settles an older approval on the page when the event stream connects before the answer", async () => {
+    const { runtime } = await boot([
+        {
+            prompt: "Post update",
+            reply: { name: "post_update", id: "draft", input: { body: "Shipped" } },
+        },
+        { prompt: "Is the office open?", reply: "Yes." },
+        { result: { id: "draft", content: { posted: "Shipped" } }, reply: "Update posted." },
+    ]);
+    const subscribed = Promise.withResolvers<void>();
+    const chat = handler(runtime, "web", {
+        agent: "helper",
+        identify: async (req) => (req.headers.get("cookie") === "session=maya" ? maya : null),
+    });
+    app.mount("/web", async (req) => {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith("/waits/")) await subscribed.promise;
+        const response = await chat(req);
+        if (path === "/events" && response.ok) subscribed.resolve();
+        return response;
+    });
+    const { page, send, button, idle } = await openChat(app, { url: "/web" });
+    const login = () =>
+        page.context().addCookies([{ name: "session", value: "maya", url: app.url }]);
+    await login();
+    await send("Post update");
+    await button("Approve").waitFor();
+    const [wait] = await runtime.for(maya).waits.list();
+    await send("Is the office open?");
+    await page.getByText("Yes.", { exact: true }).waitFor();
+    await idle();
+    await button("Approve").click();
+    await page.getByText("Update posted.", { exact: true }).waitFor();
+    await idle();
+    expect(await button("Approve").count()).toBe(0);
+    expect(await runtime.for(maya).waits.list({ status: "approved" })).toContainEqual(
+        expect.objectContaining({ id: wait!.id }),
+    );
+    expect(await runtime.for(maya).waits.list()).toEqual([]);
+});
+
+it.each(["memory", "postgres"])(
+    "keeps SMS buttons on the same thread through a web handoff and explicit resume (%s)",
+    async (backend) => {
+        const model = "claude-sonnet-5-5";
+        const api = await modelServer("anthropic", model, [
+            { prompt: "Order status", reply: "In transit" },
+            { prompt: "Show order", reply: { id: "lookup", name: "lookup", input: {} } },
+            { result: { id: "lookup", content: { id: "42" } }, reply: "Found." },
+            { prompt: "on order (42)", reply: "Arriving Tuesday." },
+            {
+                prompt: "Escalate",
+                reply: {
+                    id: "escalate",
+                    name: "handoff",
+                    input: { to: "support", note: "Customer wants a supervisor" },
+                },
+            },
+            { prompt: "Back to tracking", reply: "Tracking resumed." },
+        ]);
+        onTestFinished(api.close);
+        const order = widget({
+            name: "order",
+            data: z.object({ id: z.string() }),
+            text: "Order {id}",
+            layout: card({
+                title: "Order {id}",
+                buttons: [{ label: "Details", action: "details", value: "{id}" }],
+            }),
+        });
+        const lookup = tool({
+            name: "lookup",
+            description: "Read order",
+            effect: "read",
+            show: order,
+            input: z.object({}),
+            async run() {
+                return { id: "42" };
+            },
+        });
+        const helper = agent({
+            name: "shop",
+            instructions: "Look up orders",
+            tools: [lookup],
+            handoffs: [person("support")],
+            model: anthropic(model, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+        });
+        const runtime = createRuntime({
+            agents: [helper],
+            channels: channels(),
+            store: backend === "memory" ? memoryStore() : store,
+        });
+        runtimes.push(runtime);
+        mount(runtime, helper);
+        await linqFake.inbound(MAYA_PHONE, "Order status");
+        await expect.poll(texts).toEqual(["In transit"]);
+        const thread = "linq:" + linqFake.chatFor(MAYA_PHONE).id;
+        const { page, send, button, idle } = await openChat(app, {
+            url: "/web-own",
+            thread,
+            headers: { "x-user": "maya" },
+        });
+        await send("Show order");
+        await page.getByText("Order 42", { exact: true }).waitFor();
+        await idle();
+        expect(
+            (await webPost("/web/actions", { thread, widget: "order", action: "details" })).status,
+        ).toBe(400);
+        await button("Details").click();
+        await idle();
+        await page.getByText("Arriving Tuesday.", { exact: true }).waitFor();
+        expect((await runtime.for(maya).threads.messages(thread)).at(-1)?.text).toBe(
+            "Arriving Tuesday.",
+        );
+        await send("Escalate");
+        await button("Send").waitFor();
+        const threads = runtime.for(maya).threads;
+        expect((await threads.get(thread))?.handedOff).toBe("support");
+        await send("Supervisor only");
+        await button("Send").waitFor();
+        await button("Details").click();
+        await idle();
+        expect((await threads.messages(thread)).slice(-2).map((m) => m.text)).toEqual([
+            "Supervisor only",
+            "Pressed \"Details\" on order (42)",
+        ]);
+        expect(api.requests).toHaveLength(5);
+        expect(await threads.resume(thread)).toBe(true);
+        expect(await threads.resume(thread)).toBe(false);
+        await send("Back to tracking");
+        await page.getByText("Tracking resumed.", { exact: true }).waitFor();
+        await idle();
+        expect((await threads.messages(thread)).at(-1)?.text).toBe("Tracking resumed.");
+        await expect.poll(pending).toEqual([]);
+        expect(texts()).toEqual(["In transit"]);
+    },
+);
+it("records queued and subsequent web messages while a supervisor owns the conversation", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const teamLookup = tool({
+        name: "find_team",
+        description: "Find an available supervisor",
+        effect: "read",
+        input: z.object({}),
+        async run() {
+            started.resolve();
+            await release.promise;
+            return "support";
+        },
+    });
+    const model = "claude-sonnet-5-5";
+    const api = await modelServer("anthropic", model, [
+        { prompt: "Get a supervisor", reply: { name: "find_team", id: "find", input: {} } },
+        {
+            result: { id: "find", content: "support" },
+            reply: {
+                name: "handoff",
+                id: "transfer",
+                input: { to: "support", note: "Take over this case" },
+            },
+        },
+    ]);
+    onTestFinished(api.close);
+    const assistant = agent({
+        name: "desk",
+        instructions: "Route to the available team",
+        model: anthropic(model, { apiKey: api.apiKey, baseURL: api.baseURL, maxRetries: 0 }),
+        tools: [teamLookup],
+        handoffs: [person("support")],
+    });
+    const runtime = createRuntime({ store, agents: [assistant], channels: [web()] });
+    runtimes.push(runtime);
+    app.mount("/web", handler(runtime, "web", { agent: assistant, identify: async () => maya }));
+    const post = (text: string) => webPost("/web/messages", { text, thread: "case" });
+    const first = post("Get a supervisor");
+    await Promise.race([started.promise, first]);
+    const second = post("Extra context");
+    const client = runtime.for(maya);
+    try {
+        await expect.poll(() => client.runs.list({ thread: "web:case" })).toHaveLength(2);
+    } finally {
+        release.resolve();
+    }
+    for (const response of await Promise.all([first, second])) {
+        expect(response.status).toBe(200);
+        await response.json();
+    }
+    const last = await post("Another detail");
+    expect(last.status).toBe(202);
+    expect(await last.json()).toEqual({ thread: "case", recorded: true });
+    expect((await client.threads.messages("web:case")).slice(-2).map((m) => m.text)).toEqual([
+        "Extra context",
+        "Another detail",
+    ]);
+    expect(await runtime.for({ ...maya, user: "other" }).threads.resume("web:case")).toBe(false);
+    expect((await client.threads.get("web:case"))?.handedOff).toBe("support");
+    expect(api.requests).toHaveLength(2);
+});
+
+it.each(["Approve", "Decline"])(
+    "reviews an order cancellation from its Slack card and applies %s to the selected order",
+    async (decision) => {
+        await pool.query(
+            `INSERT INTO ${schema}.orders (actor,id,status) VALUES ($1,7,'packing'),($1,8,'packing')`,
+            [maya.user],
+        );
+        const orders = async () =>
+            (
+                await pool.query<{ id: number; status: string; changes: number }>(
+                    `SELECT id,status,changes FROM ${schema}.orders WHERE actor=$1 ORDER BY id`,
+                    [maya.user],
+                )
+            ).rows;
+        const packing = (id: number) => ({ id, status: "packing", changes: 0 });
+        const order = widget({
+            name: "order",
+            data: z.object({ id: z.number(), status: z.string() }),
+            text: "Order {id} is {status}.",
+            layout: card({
+                title: "Order {id}",
+                fields: [["Status", "{status}"]],
+                buttons: [{ label: "Cancel order", action: "cancel", value: "{id}" }],
+            }),
+        });
+        const input = z.object({ id: z.number().int() });
+        const lookup = tool({
+            name: "lookup",
+            description: "Read order status",
+            effect: "read",
+            input,
+            show: order,
+            async run({ id }, ctx) {
+                return (
+                    await pool.query<{ id: number; status: string }>(
+                        `SELECT id,status FROM ${schema}.orders WHERE actor=$1 AND id=$2`,
+                        [ctx.user, id],
+                    )
+                ).rows[0]!;
+            },
+        });
+        const cancel = tool({
+            name: "cancel",
+            description: "Cancel an order",
+            effect: "write",
+            input,
+            async run({ id }, ctx) {
+                const result = await pool.query(
+                    `UPDATE ${schema}.orders SET status='cancelled',changes=changes+1 WHERE actor=$1 AND id=$2`,
+                    [ctx.user, id],
+                );
+                return { cancelled: result.rowCount };
+            },
+        });
+        const approved = decision === "Approve";
+        const reply = approved ? "Order 7 cancelled." : "Order 7 kept.";
+        await boot(
+            [
+                { prompt: "order 7?", reply: { name: "lookup", id: "find", input: { id: 7 } } },
+                {
+                    result: { id: "find", content: { id: 7, status: "packing" } },
+                    reply: "Order 7 is packing.",
+                },
+                {
+                    prompt: "Pressed \"Cancel order\" (7)",
+                    reply: { name: "cancel", id: "cancel7", input: { id: 7 } },
+                },
+                {
+                    result: approved
+                        ? { id: "cancel7", content: { cancelled: 1 } }
+                        : { id: "cancel7", error: true },
+                    reply,
+                },
+            ],
+            {},
+            [lookup, cancel],
+        );
+        await slackFake.mention(mayaSlack.id, general.id, "order 7?");
+        const withButton = (label: string) =>
+            slackFake.waitForPost(
+                (post) =>
+                    post.channel === general.id &&
+                    post.blocks.some(
+                        (b) => b.type === "actions" && JSON.stringify(b).includes(label),
+                    ),
+            );
+        const cardPost = await withButton("Cancel order");
+        expect(JSON.stringify(cardPost.blocks)).toContain("*Order 7*");
+        await posted("Order 7 is packing.");
+        await slackFake.click(mayaSlack.id, cardPost, "Cancel order");
+        const review = await withButton("Approve");
+        expect(await orders()).toEqual([packing(7), packing(8)]);
+        await slackFake.click(mayaSlack.id, review, decision);
+        await posted(reply);
+        expect(await orders()).toEqual([
+            approved ? { id: 7, status: "cancelled", changes: 1 } : packing(7),
+            packing(8),
+        ]);
+    },
+);
+
+it("keeps a headless support inbox in sync when another device declines and the operator switches cases", async () => {
+    const { runtime } = await boot([
+        {
+            prompt: "Send an apology",
+            reply: { id: "note", name: "post_update", input: { body: "Sorry for the delay" } },
+        },
+        {
+            result: { id: "note", error: true, content: "Already contacted" },
+            reply: "Draft discarded.",
+        },
+        {
+            prompt: "How is the replacement?",
+            forbid: ["Sorry for the delay", "Already contacted", "apology"],
+            reply: "Replacement dispatched.",
+        },
+    ]);
+    let signedIn = true;
+    const options = {
+        url: app.url + "/web",
+        thread: "case-72",
+        headers: () => ({ "x-user": signedIn ? "maya" : "" }),
+    };
+    const inbox = createChatSession(options);
+    const states: string[] = [];
+    const unsubscribe = inbox.subscribe(() => states.push(inbox.getState().status));
+    await inbox.send("Send an apology");
+    expect(inbox.getState().status).toBe("waiting");
+    const owner = runtime.for(maya);
+    const [wait] = await owner.waits.list({ thread: "web:case-72" });
+    const otherDevice = await owner.decline(wait!.id, { reason: "Already contacted" });
+    expect(otherDevice.status).toBe("declined");
+    await inbox.answer(wait!.id, "approve");
+    expect(inbox.getState().status).toBe("idle");
+    expect(inbox.getState().items).toContainEqual(
+        expect.objectContaining({
+            name: "settled",
+            data: expect.objectContaining({ status: "declined" }),
+        }),
+    );
+    expect(inbox.getState().items).toContainEqual(
+        expect.objectContaining({ text: "Draft discarded." }),
+    );
+    expect(await owner.waits.list({ status: "approved" })).toEqual([]);
+    expect(states).toContain("streaming");
+    inbox.configure({ ...options, thread: "case-83" });
+    expect(inbox.getState().items).toEqual([]);
+    signedIn = false;
+    await inbox.send("Any news?");
+    expect(inbox.getState().error?.message).toBe("Unauthorized");
+    expect(await owner.threads.get("web:case-83")).toBeUndefined();
+    signedIn = true;
+    await inbox.send("How is the replacement?");
+    expect(inbox.getState().result?.text).toBe("Replacement dispatched.");
+    expect(inbox.getState().error).toBeUndefined();
+    expect((await owner.threads.messages("web:case-83")).map((m) => m.text)).toEqual([
+        "How is the replacement?",
+        "Replacement dispatched.",
+    ]);
+    unsubscribe();
 });

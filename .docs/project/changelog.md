@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Record web messages and widget actions during human handoff. Hosts can return a thread to the assistant with `client.threads.resume(id)`.
+- Erase assistant replies from shared history when their initiating user is deleted, including saved prompts in paused conversations.
+
 ## 0.1.0-rc.1
 
 Initial developer preview for Node 24 and later.

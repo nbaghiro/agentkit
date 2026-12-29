@@ -32,6 +32,27 @@ function list(value: unknown): Body[] {
     return value.map(object);
 }
 
+type Conversation = { matches: (request: Body) => boolean; steps: Exchange[] };
+
+function contains(value: unknown, text: string): boolean {
+    if (typeof value === "string") {
+        if (value.includes(text)) return true;
+        if (!/^\s*(?:\{|\[|")/.test(value)) return false;
+        let decoded: unknown;
+        try {
+            decoded = JSON.parse(value);
+        } catch {
+            return false;
+        }
+        return contains(decoded, text);
+    }
+    if (value && typeof value === "object")
+        return Object.entries(value).some(
+            ([key, item]) => key.includes(text) || contains(item, text),
+        );
+    return false;
+}
+
 function verifyTurn(protocol: Protocol, body: Body, step: Exchange, previous?: Call) {
     const gemini = protocol === "gemini",
         responses = protocol === "responses";
@@ -45,14 +66,13 @@ function verifyTurn(protocol: Protocol, body: Body, step: Exchange, previous?: C
           : protocol === "chat"
             ? messages.find((m) => m.role === "system")?.content
             : body.system;
-    if (step.system)
-        assert(JSON.stringify(system ?? "").includes(step.system), "Missing instructions");
+    if (step.system) assert(contains(system, step.system), "Missing instructions");
     if (step.prompt) {
         assert.equal(last.role, "user");
-        assert(JSON.stringify(last).includes(step.prompt), "Missing current user input");
+        assert(contains(last, step.prompt), "Missing current user input");
     }
     for (const secret of step.forbid ?? []) {
-        assert(!JSON.stringify(body).includes(secret), "Private field in provider request");
+        assert(!contains(body, secret), "Private field in provider request");
     }
     const tools = list(body.tools ?? []).flatMap((t) =>
         gemini ? list(t.functionDeclarations) : protocol === "chat" ? [object(t.function)] : [t],
@@ -327,7 +347,7 @@ function stream(protocol: Protocol, model: string, answer: string | Call, index:
 export async function modelServer(
     protocol: Protocol,
     model: string,
-    steps: Exchange[],
+    script: Exchange[] | { conversations: Conversation[] },
     anonymous = false,
 ) {
     const key = "local-" + crypto.randomUUID();
@@ -340,7 +360,9 @@ export async function modelServer(
     const requests: Body[] = [];
     const failures: Error[] = [];
     const signals = new EventEmitter();
-    let previous: Call | undefined;
+    const conversations = (
+        Array.isArray(script) ? [{ matches: () => true, steps: script }] : script.conversations
+    ).map((plan) => ({ ...plan, index: 0, calls: new Map<string, Call>() }));
     let pending = 0;
     async function serve(req: IncomingMessage, res: ServerResponse) {
         assert.equal(req.method, "POST");
@@ -359,14 +381,19 @@ export async function modelServer(
             assert.equal(body.model, model);
             assert.equal(body.stream, true);
         }
-        const step = steps[requests.length];
         requests.push(body);
+        const matching = conversations.filter((c) => c.matches(body));
+        assert.equal(matching.length, 1, "Expected exactly one matching conversation");
+        const conversation = matching[0]!;
+        const step = conversation.steps[conversation.index++];
         assert(step, "Unexpected extra model call");
-        if (step.result && previous)
-            assert.equal(step.result.id, previous.id, "Unexpected call correlation");
+        const previous = step.result && conversation.calls.get(step.result.id);
+        if (step.result && conversation.calls.size) assert(previous, "Unexpected call correlation");
         const reply = verifyTurn(protocol, body, step, previous);
         if (!step.interrupt && !(typeof reply === "object" && "status" in reply)) {
-            previous = typeof reply === "object" && "name" in reply ? reply : undefined;
+            if (step.result) conversation.calls.delete(step.result.id);
+            if (typeof reply === "object" && "name" in reply)
+                conversation.calls.set(reply.id, reply);
         }
         if (typeof reply !== "string" && "status" in reply) {
             const status = reply.status;
@@ -445,7 +472,8 @@ export async function modelServer(
             await closed;
         }
         if (failures[0]) throw failures[0];
-        assert.equal(requests.length, steps.length, protocol + " unused exchanges");
+        for (const c of conversations)
+            assert.equal(c.index, c.steps.length, protocol + " unused exchanges");
         assert.equal(unfinished, 0, "Unfinished model streams");
     }
     return {

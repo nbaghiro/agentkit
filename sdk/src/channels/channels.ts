@@ -446,9 +446,12 @@ function hookHandler(host: Internals, ch: Channel, options: HandlerOptions) {
             if (!info || info.channel !== name || !declared(host, e.widget, e.action))
                 throw new AgentkitError("invalid_input", "That button belongs elsewhere");
             audience = info.audience;
-            return start(client, scope, thread, e, audience, {
-                text: `Pressed "${e.label}"` + (e.value ? ` (${e.value})` : ""),
-            });
+            const text = `Pressed "${e.label}"` + (e.value ? ` (${e.value})` : "");
+            if (info.handedOff) {
+                await client.threads.add(thread, { text, id: e.id, audience });
+                return;
+            }
+            return start(client, scope, thread, e, audience, { text });
         }
         const info = await host.open(scope, thread, e.audience, { channel: name, place: e.place });
         if (info.channel !== name)
@@ -486,6 +489,12 @@ function hookHandler(host: Internals, ch: Channel, options: HandlerOptions) {
             if (out) return;
         }
         if (!e.text.trim() && !e.files?.length) return notice(replies.unsupported);
+        if (!e.addressed || info.handedOff) {
+            const recorded =
+                e.text.trim() || "Sent " + (e.files?.map((f) => f.name).join(", ") ?? "");
+            await client.threads.add(thread, { text: recorded, id: e.id, audience: e.audience });
+            return;
+        }
         if (e.audience === "private" && !e.files?.length) {
             const word = yesNo(e.text);
             if (word) {
@@ -497,11 +506,6 @@ function hookHandler(host: Internals, ch: Channel, options: HandlerOptions) {
             }
             const [question, ...others] = await client.waits.list({ thread, kind: "question" });
             if (question && !others.length) return answer(question.id, "answer", e.text);
-        }
-        const recorded = e.text.trim() || "Sent " + (e.files?.map((f) => f.name).join(", ") ?? "");
-        if (!e.addressed || info.handedOff) {
-            await client.threads.add(thread, { text: recorded, id: e.id, audience: e.audience });
-            return;
         }
         if (quiet) return hold(scope, thread, e, run);
         return start(client, scope, thread, e, e.audience, {
@@ -598,7 +602,11 @@ function hookHandler(host: Internals, ch: Channel, options: HandlerOptions) {
                 const id = batch.ids?.[0];
                 if (!id) return;
                 try {
-                    if (!(await store.get(scope, id)))
+                    if (
+                        !(await store.get(scope, id)) &&
+                        (!ch.capabilities.optOut ||
+                            (await store.read(scope, consentKey(name))) !== false)
+                    )
                         await start(
                             host.client(scope, name, undefined, id),
                             scope,
@@ -828,58 +836,61 @@ function webHandler(host: Internals, options: WebHandlerOptions) {
                 return json({ ...part, ...plainWidget(part.name, part.data, host.widgets) });
             }
             if (request.method !== "POST") return json({ error: "Unknown route" }, 404);
-            if (pathname === "/messages") {
-                const name = data.thread === undefined ? randomUUID() : text(data.thread);
+            const submit = async (name: string, input: string, action: boolean) => {
                 let thread = "web:" + name;
                 let via: { channel: string; place: Place } | undefined;
-                if (options.threads === "own") {
-                    const own = await host.store.thread(scope, name);
-                    if (own?.channel && own.channel !== "web" && own.audience === "private") {
-                        thread = name;
-                        via = { channel: "web", place: { thread: name } };
-                    }
-                }
-                if (!via) {
-                    const info = await host.open(scope, thread, "private", {
-                        channel: "web",
-                        place: { thread: name },
-                    });
-                    if (info.channel !== "web")
+                const own =
+                    options.threads === "own" ? await host.store.thread(scope, name) : undefined;
+                let info;
+                if (own?.channel && own.channel !== "web" && own.audience === "private") {
+                    thread = name;
+                    via = { channel: "web", place: { thread: name } };
+                    info = own;
+                } else {
+                    info = action
+                        ? await host.store.thread(scope, thread)
+                        : await host.open(scope, thread, "private", {
+                              channel: "web",
+                              place: { thread: name },
+                          });
+                    if (info?.channel !== "web")
                         throw new AgentkitError("invalid_input", "That thread belongs elsewhere");
                 }
-                const run = host
-                    .client(scope, "web", via)
-                    .run(options.agent, text(data.text), { thread, audience: "private" });
-                const named = via ? thread : name;
+                const speaker = host.client(scope, "web", via);
+                if (info.handedOff) {
+                    await speaker.threads.add(thread, { text: input, audience: "private" });
+                    return json({ thread: name, recorded: true }, 202);
+                }
+                const run = speaker.run(options.agent, input, { thread, audience: "private" });
+                if (action) {
+                    await host.accepted(run);
+                    return json({ run: run.id, thread: name });
+                }
                 if (request.headers.get("accept")?.includes("text/event-stream"))
-                    return stream(run, true, named);
+                    return stream(run, true, name);
                 const result = await run.result;
                 return json({
                     run: run.id,
-                    thread: named,
+                    thread: name,
                     result: result.error ? { ...result, error: publicError(result.code) } : result,
                 });
+            };
+            if (pathname === "/messages") {
+                const name = data.thread === undefined ? randomUUID() : text(data.thread);
+                return await submit(name, text(data.text), false);
             }
             if (pathname === "/actions") {
-                // A button on a widget a tool or agent showed: only actions the widget declares,
-                // and the press reaches the agent as the person's message.
                 const name = text(data.widget);
                 const action = text(data.action);
                 const button = declared(host, name, action);
                 if (!button) throw new AgentkitError("invalid_input", "Unknown action");
-                const thread = text(data.thread);
-                const info = await host.store.thread(scope, "web:" + thread);
-                if (info?.channel !== "web")
-                    throw new AgentkitError("invalid_input", "Unknown thread");
                 const value = typeof data.value === "string" ? data.value.slice(0, 200) : "";
                 const label = button.label.includes("{") ? action : button.label;
-                const run = client.run(
-                    options.agent,
+                return await submit(
+                    text(data.thread),
                     `Pressed "${label}" on ${name}` + (value ? ` (${value})` : ""),
-                    { thread: "web:" + thread, audience: "private" },
+                    true,
                 );
-                await host.accepted(run);
-                return json({ run: run.id, thread });
             }
             if (waitId) {
                 // `action` is the field's earlier name, still read for clients built before.

@@ -4,6 +4,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
     agent,
+    askUser,
     createRuntime,
     memoryStore,
     tool,
@@ -240,7 +241,21 @@ describe.each(stores)("events on the %s store", (_, make) => {
         const open: RunEvent[] = [];
         for await (const e of client.runs.follow(run.id)) open.push(e);
         expect(open.at(-1)).toMatchObject({ type: "wait", wait: { status: "open" } });
+        const stop = new AbortController();
+        const replay = client.runs.follow(run.id, { signal: stop.signal });
+        expect((await replay.next()).value).toEqual(open[0]);
+        stop.abort();
+        expect((await replay.next()).done).toBe(true);
+        expect((await client.runs.follow(run.id, { signal: stop.signal }).next()).done).toBe(true);
+
+        const cursor = open.at(-1)!.seq;
+        const resume = client.runs.follow(run.id, { after: cursor });
+        const next = resume.next();
+        const future = client.runs.follow(run.id, { after: cursor + 100 }).next();
         await client.approve(wait.id);
+        expect((await next).value).toMatchObject({ type: "wait", wait: { status: "approved" } });
+        await resume.return(undefined);
+        expect((await future).done).toBe(true);
         const all: RunEvent[] = [];
         for await (const e of client.runs.follow(run.id)) all.push(e);
         expect(all.at(-1)?.type).toBe("done");
@@ -408,6 +423,147 @@ describe.each(stores)("events on the %s store", (_, make) => {
         }
         expect(attempts).toEqual(["first", "second", "third"]);
         await runtime.close();
+    });
+    it("joins the shared queue if another teammate creates the thread during authorization", async () => {
+        const { maya, lee } = fresh();
+        const checking = Promise.withResolvers<void>();
+        const allowed = Promise.withResolvers<void>();
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const lookup = tool({
+            name: "lookup",
+            description: "Look up shipment",
+            effect: "read",
+            input: z.object({}),
+            async run() {
+                started.resolve();
+                await release.promise;
+                return "shipped";
+            },
+        });
+        const fast = agent({
+            name: "orders",
+            instructions: "Check shipment",
+            tools: [lookup],
+            model: scriptedModel([[toolCall("lookup", {})], "Order shipped"]),
+        });
+        const follow = agent({
+            name: "support",
+            instructions: "Help",
+            model: scriptedModel(["Noted"]),
+        });
+        const rt = createRuntime({
+            agents: [fast, follow],
+            store: make(),
+            authorize: () => true,
+            async canRun(scope) {
+                if (scope.user === lee.user) {
+                    checking.resolve();
+                    await allowed.promise;
+                }
+                return true;
+            },
+        });
+        const second = rt.for(lee).run(follow, "Record shipping date", { thread: "orders" });
+        await checking.promise;
+        const first = rt
+            .for(maya)
+            .run(fast, "Check shipment", { thread: "orders", audience: "shared" });
+        try {
+            await started.promise;
+            allowed.resolve();
+            const status = await Promise.race([
+                second.result,
+                new Promise((resolve) => setTimeout(() => resolve("queued"), 150)),
+            ]);
+            expect(status).toBe("queued");
+            release.resolve();
+            await Promise.all([first.result, second.result]);
+            expect((await rt.for(maya).threads.messages("orders")).map((m) => m.text)).toEqual([
+                "Check shipment",
+                "Order shipped",
+                "Record shipping date",
+                "Noted",
+            ]);
+        } finally {
+            allowed.resolve();
+            release.resolve();
+            await rt.close();
+        }
+    });
+    it.each(["answer", "stop"])(
+        "counts a waiting billing assistant exactly once on %s",
+        async (action) => {
+            const { maya } = fresh();
+            const billing = agent({
+                name: "billing",
+                instructions: "Check invoice",
+                tools: [askUser],
+                model: scriptedModel(
+                    [[toolCall("ask_user", { question: "Invoice number?" })], "Paid"],
+                    { input: 70, output: 30 },
+                    { price: () => 0.7 },
+                ),
+            });
+            const desk = agent({
+                name: "desk",
+                instructions: "Delegate",
+                subagents: [billing],
+                model: scriptedModel(
+                    [[toolCall("ask_billing", { task: "Check payment" })], "Sorted"],
+                    { input: 10, output: 5 },
+                    { price: () => 0.1 },
+                ),
+            });
+            const rt = createRuntime({ scope: maya, agents: [desk], store: make() });
+            try {
+                const run = rt.run(desk, "Check billing");
+                const waiting = await run.result;
+                expect(waiting.usage).toMatchObject({ input: 80, output: 35 });
+                expect((await rt.usage()).cost).toBeCloseTo(0.8);
+                if (action === "stop") await run.stop();
+                else await rt.answer(waiting.waits[0]!.id, "42");
+                const result = (await rt.runs.get(run.id))?.result;
+                const steps = (await rt.runs.events(run.id)).filter((e) => e.type === "step");
+                const input = steps.reduce((n, e) => n + e.usage.input, 0);
+                expect(input).toBe(action === "stop" ? 80 : 160);
+                expect(result?.usage.input).toBe(input);
+                expect((await rt.usage()).input).toBe(input);
+                expect((await rt.usage()).cost).toBeCloseTo(action === "stop" ? 0.8 : 1.6);
+            } finally {
+                await rt.close();
+            }
+        },
+    );
+    it("keeps a private inbox usable when another person creates a shared inbox with the same ID", async () => {
+        const { maya, lee } = fresh();
+        const model = scriptedModel(["Private answer", "Team answer", "Private follow-up"]);
+        const bot = agent({ name: "desk", instructions: "Help", model });
+        const runtime = createRuntime({ agents: [bot], store: make(), authorize: () => true });
+        const personal = runtime.for(maya),
+            team = runtime.for(lee);
+        const thread = "inbox";
+        try {
+            await personal.run(bot, "My invoice", { thread }).result;
+            await team.run(bot, "Team order", { thread, audience: "shared" }).result;
+            expect((await personal.run(bot, "Continue", { thread }).result).text).toBe(
+                "Private follow-up",
+            );
+            expect(await personal.threads.list()).toEqual([{ id: thread }]);
+            expect((await personal.threads.messages(thread)).map((m) => m.text)).toEqual([
+                "My invoice",
+                "Private answer",
+                "Continue",
+                "Private follow-up",
+            ]);
+            expect((await team.threads.messages(thread)).map((m) => m.text)).toEqual([
+                "Team order",
+                "Team answer",
+            ]);
+            expect(JSON.stringify(model.requests[2])).not.toContain("Team order");
+        } finally {
+            await runtime.close();
+        }
     });
     it("allows independent private turns under the same thread name", async () => {
         const { maya, lee } = fresh();

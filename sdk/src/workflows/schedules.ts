@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AgentkitError } from "../core/errors.ts";
 import { toJson } from "../core/json.ts";
+import { workflowInput } from "./workflow.ts";
 import type { Agent, Workflow } from "../runtime.ts";
 import type { Actor, Duration } from "../core/engine.ts";
 import type { RunId, Store } from "../storage/store.ts";
@@ -112,14 +113,16 @@ export function schedules(
                 throw new AgentkitError("unavailable", "Schedules require a durable driver");
             const a = await lookup(target, scope);
             const name = a.name;
-            const input = toJson(opts.input, "Scheduled input");
-            if (
+            const input =
                 "run" in a
-                    ? (await a.input["~standard"].validate(input)).issues
-                    : typeof input !== "string"
-            )
-                throw new AgentkitError("invalid_input", `Invalid scheduled input for "${name}"`);
-            if (!("run" in a) && typeof input === "string") {
+                    ? workflowInput(a, opts.input, checkInput)
+                    : toJson(opts.input, "Scheduled input");
+            if (!("run" in a)) {
+                if (typeof input !== "string")
+                    throw new AgentkitError(
+                        "invalid_input",
+                        `Invalid scheduled input for "${name}"`,
+                    );
                 if (!input.trim())
                     throw new AgentkitError("invalid_input", "Scheduled input must not be empty");
                 checkInput(input);

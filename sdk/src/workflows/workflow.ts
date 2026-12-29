@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Agent, AgentLimits, Schema, Tool } from "../runtime.ts";
-import { AgentkitError, type ErrorCode } from "../core/errors.ts";
+import { AgentkitError, describeIssues, toIssues, type ErrorCode } from "../core/errors.ts";
 import { toJson, type Jsonify } from "../core/json.ts";
 import { view, type Duration, type Scope } from "../core/engine.ts";
 import { newWaitId, type RunRecord, type Wait } from "../storage/store.ts";
@@ -47,6 +47,29 @@ export interface Workflow<I = unknown, O = unknown, In = I> {
 }
 export function workflow<I, O, In = I>(definition: Workflow<I, O, In>): Workflow<I, O, In> {
     return definition;
+}
+export function workflowInput(a: Workflow, input: unknown, checkSize: (text: string) => void) {
+    const stored = toJson(input, `Input for workflow "${a.name}"`);
+    if (stored !== undefined)
+        checkSize(typeof stored === "string" ? stored : JSON.stringify(stored));
+    // Validate a copy so schema transforms cannot change the input saved for replay.
+    const validated = a.input["~standard"].validate(structuredClone(stored));
+    if ("then" in validated) {
+        validated.catch(() => undefined);
+        throw new AgentkitError(
+            "invalid_config",
+            `Workflow "${a.name}" input validation must be synchronous`,
+        );
+    }
+    if (validated.issues) {
+        const issues = toIssues(validated.issues);
+        throw new AgentkitError(
+            "invalid_input",
+            `Invalid input for workflow "${a.name}": ${describeIssues(issues)}`,
+            { issues },
+        );
+    }
+    return stored;
 }
 export type JournalError = {
     code: ErrorCode;

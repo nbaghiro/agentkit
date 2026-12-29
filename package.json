@@ -38,7 +38,7 @@
         "catalog:check": "node sdk/src/models/catalog-check-cli.ts",
         "models:live": "AGENTKIT_LIVE=1 pnpm test:e2e tests/e2e/quality.e2e.test.ts",
         "test:soak": "AGENTKIT_SOAK_MINUTES=${AGENTKIT_SOAK_MINUTES:-15} pnpm test:e2e tests/e2e/scale.e2e.test.ts",
-        "test:sdk": "vitest run --project unit --project e2e --coverage",
+        "test:sdk": "sh scripts/test-sdk.sh",
         "example": "node scripts/example.js",
         "test:examples": "pnpm test:e2e tests/e2e/examples.e2e.test.ts",
         "docs:check": "node scripts/docs.js",

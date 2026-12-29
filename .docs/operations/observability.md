@@ -34,7 +34,7 @@ What a run record holds: the model's transcript verbatim (its own text and tool 
 
 ## Usage and cost
 
-Each `step` event carries tokens and dollars, and each run keeps the sum. `client.usage({ agent, from, to })` adds up the runs created in that window, for the person's runs on a person's client and for the whole workspace on the workspace client. It returns `Spend`, the token counts plus `cost`. On Postgres the sum is computed in the database. Omit the filter for every run.
+Each `step` event carries tokens and dollars, and each run keeps the sum. Delegated calls count while a child is waiting and remain in the total if the parent is stopped. `client.usage({ agent, from, to })` adds up the runs created in that window, for the person's runs on a person's client and for the whole workspace on the workspace client. It returns `Spend`, the token counts plus `cost`. On Postgres the sum is computed in the database. Omit the filter for every run.
 
 ## Tracing and evaluations
 

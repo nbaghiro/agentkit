@@ -148,6 +148,10 @@ export function createChatSession(initial: ChatOptions): ChatSession {
                 body: JSON.stringify({ text: trimmed, ...(thread ? { thread } : {}) }),
                 signal: controller.signal,
             });
+            if (response.status === 202) {
+                if (!controller.signal.aborted) dispatch({ type: "closed" });
+                return;
+            }
             await read(response, controller.signal);
         });
     }
@@ -165,7 +169,11 @@ export function createChatSession(initial: ChatOptions): ChatSession {
         const following =
             controller && run
                 ? guarded(controller, async () => {
-                      dispatch({ type: "following", run });
+                      dispatch({
+                          type: "following",
+                          run,
+                          ...(widget?.waitSeq !== undefined ? { after: widget.waitSeq } : {}),
+                      });
                       const query = new URLSearchParams({ run, after: String(state.seq) });
                       const response = await fetcher(`${base()}/events?${query.toString()}`, {
                           headers: { ...headers(), accept: "text/event-stream" },
@@ -212,6 +220,10 @@ export function createChatSession(initial: ChatOptions): ChatSession {
                 body: JSON.stringify({ thread, widget, action, ...(value ? { value } : {}) }),
                 signal: controller.signal,
             });
+            if (pressed.status === 202) {
+                if (!controller.signal.aborted) dispatch({ type: "closed" });
+                return;
+            }
             const body: unknown = pressed.ok ? await pressed.json() : null;
             const run =
                 typeof body === "object" && body !== null && "run" in body ? body.run : undefined;

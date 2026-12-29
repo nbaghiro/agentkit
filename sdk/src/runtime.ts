@@ -106,6 +106,7 @@ import {
     newWaitId,
     sameScope,
     rowOf,
+    totals,
     settled as untilSettled,
     type Store,
     type Result,
@@ -119,7 +120,7 @@ import {
     type Wait,
     type WaitStatus,
 } from "./storage/store.ts";
-import { runWorkflow, type Workflow } from "./workflows/workflow.ts";
+import { runWorkflow, workflowInput, type Workflow } from "./workflows/workflow.ts";
 import { clean, jsonText, toJson } from "./core/json.ts";
 import { guard } from "./storage/records.ts";
 import { register } from "./core/internal.ts";
@@ -954,6 +955,11 @@ export function createRuntime(
                 "invalid_config",
                 "Durable execution requires an explicit shared store",
             );
+        // A checkpoint advances the record version. Only a new dispatch supersedes a job.
+        const currentJob = (r: RunRecord, job: Job) =>
+            belongs(shared, r) &&
+            job.version >= (r.queued?.version ?? 1) &&
+            job.version <= r.version;
         const run = async (job: Job, signal: AbortSignal) => {
             const actor = actorOf(job.scope);
             const wake = await shared.store.serial(
@@ -961,7 +967,7 @@ export function createRuntime(
                 "job:" + job.id,
                 async (held) => {
                     const r = await shared.store.get(actor, job.id);
-                    if (!r || !belongs(shared, r) || r.version < job.version) return;
+                    if (!r || !currentJob(r, job)) return;
                     if (r.result) {
                         const [wait] = r.result.waits;
                         if (wait) await durable.expire(actor, wait);
@@ -981,7 +987,7 @@ export function createRuntime(
                 const actor = actorOf(job.scope);
                 await shared.store.serial(actor.workspace, "job:" + job.id, async () => {
                     const r = await shared.store.get(actor, job.id);
-                    if (r && belongs(shared, r) && !r.result && r.version >= job.version)
+                    if (r && !r.result && currentJob(r, job))
                         await terminate(shared, r, isCode(code) ? code : "internal", message);
                 });
                 await deliverPending(shared, job.id);
@@ -1043,10 +1049,7 @@ export function createRuntime(
                         const last = current.last && (await shared.store.get(actor, current.last));
                         if (previous) {
                             if (!last || last.created < previous.created) await remember();
-                            wake = await run(
-                                { id, scope: actor, version: previous.version },
-                                signal,
-                            );
+                            wake = await run({ id, scope: actor, version: 1 }, signal);
                         } else {
                             if (current.paused) return;
                             // Temporal skips a fire while the last run's workflow is going; this also
@@ -1239,7 +1242,7 @@ async function terminate(
     message: string,
     status: "failed" | "stopped" = "failed",
 ) {
-    const base = { text: "", usage: r.state.usage, cost: r.state.cost, waits: [] };
+    const base = { text: "", ...totals(r), waits: [] };
     const result: Result =
         status === "failed"
             ? { ...base, status, code: code ?? "internal", error: message }
@@ -1450,6 +1453,7 @@ function summary(r: RunRow): RunSummary {
         ...(r.result === undefined ? {} : { result: r.result }),
     });
 }
+const threadChanged = new Error("Thread owner changed during authorization");
 // One run at a time per thread. A run stopped while it waits for its turn ends as stopped.
 async function enqueue(
     shared: Shared,
@@ -1459,10 +1463,9 @@ async function enqueue(
 ): Promise<Result> {
     if (!r.thread) return fn(signal);
     if (!r.audience && shared.config.authorize) {
-        const existing = await shared.store.thread(
-            { workspace: r.scope.workspace, user: "" },
-            r.thread,
-        );
+        const existing =
+            (await shared.store.thread(r.scope, r.thread)) ??
+            (await shared.store.thread({ workspace: r.scope.workspace, user: "" }, r.thread));
         if (existing) r.audience = existing.audience;
     }
     let started = false;
@@ -1477,9 +1480,10 @@ async function enqueue(
             { signal },
         );
     } catch (error) {
+        if (error === threadChanged) return enqueue(shared, r, signal, fn);
         if (started || !signal.aborted) throw error;
         if (r.version) await terminate(shared, r, undefined, "", "stopped");
-        return { status: "stopped", text: "", usage: r.state.usage, cost: r.state.cost, waits: [] };
+        return { status: "stopped", text: "", ...totals(r), waits: [] };
     }
 }
 // Shows a top-level run on its thread's channel as it goes, where the channel can.
@@ -1491,6 +1495,7 @@ async function presence(shared: Shared, r: RunRecord, signal: AbortSignal) {
         return undefined;
     return showLive({
         dest: { channel: ch, place: home.place },
+        ...(ch.capabilities.optOut ? { optedOut: () => optedOut(shared, r.scope, ch) } : {}),
         scope: r.scope,
         key: r.id,
         thread: r.thread,
@@ -1679,16 +1684,32 @@ async function dispatchRun(
         await save(shared.store, r);
     }
     accepted();
-    const submit = driver.submit(await jobFor(shared, r, version ?? r.version), signal);
+    const job = await jobFor(shared, r, version ?? r.version);
+    const submit = driver.submit(job, signal);
     const done = new AbortController();
     const finish = () => done.abort();
     submit.then(finish, finish);
-    for await (const event of tail(shared.store, r.scope, r.id, r.seq, done.signal)) publish(event);
+    // The next segment can start before this submit returns.
+    let waiting: Result | undefined;
+    const spent = totals(r);
+    for await (const event of tail(shared.store, r.scope, r.id, r.seq, done.signal)) {
+        publish(event);
+        if (event.type === "step") {
+            spent.usage = addUsage(spent.usage, event.usage);
+            spent.cost += event.cost;
+        }
+        if (!event.parent && event.type === "wait" && event.wait.status === "open") {
+            waiting = { status: "waiting", text: "", ...spent, waits: [event.wait] };
+            break;
+        }
+    }
     await submit;
+    if (waiting) return waiting;
     if (signal.aborted) {
         await shared.store.serial(r.scope.workspace, "job:" + r.id, async () => {
             const latest = await shared.store.get(r.scope, r.id);
-            if (latest && !latest.result) await executeRun(shared, latest, signal, publish);
+            if (latest && !latest.result && latest.queued?.version === job.version)
+                await executeRun(shared, latest, signal, publish);
         });
     }
     const result = (await shared.store.get(r.scope, r.id))?.result;
@@ -1762,26 +1783,11 @@ function start(
             "unknown_target",
             `Unknown agent or workflow ${JSON.stringify(name)}: register it in agents or workflows`,
         );
-    // A workflow keeps its input as JSON and validates it again each time it runs, so the body
-    // sees the same value in memory, in Postgres and on replay.
-    const stored = "run" in a ? toJson(input, `Input for workflow "${a.name}"`) : undefined;
-    const validated = "run" in a ? a.input["~standard"].validate(stored) : undefined;
-    if (validated && "then" in validated) {
-        validated.catch(() => undefined);
-        throw new AgentkitError(
-            "invalid_config",
-            `Workflow "${a.name}" input validation must be synchronous`,
-        );
-    }
-    if (validated?.issues) {
-        const issues = toIssues(validated.issues);
-        throw new AgentkitError(
-            "invalid_input",
-            `Invalid input for workflow "${a.name}": ${describeIssues(issues)}`,
-            { issues },
-        );
-    }
-    const given = validated ? undefined : agentInput(input, a.name);
+    const stored =
+        "run" in a
+            ? workflowInput(a, input, (text) => checkSize(shared, text, "Input"))
+            : undefined;
+    const given = "run" in a ? undefined : agentInput(input, a.name);
     if (given) {
         checkSize(shared, given.text, "Input");
         toJson(given, "Input");
@@ -1793,7 +1799,7 @@ function start(
         scope,
         input: given?.text ?? "",
         ...(given?.files?.length ? { files: given.files } : {}),
-        ...(validated ? { workflow: { input: stored, entries: [] } } : {}),
+        ...("run" in a ? { workflow: { input: stored, entries: [] } } : {}),
         created: new Date().toISOString(),
         version: 0,
         seq: 0,
@@ -1853,8 +1859,7 @@ function start(
                   code: error instanceof AgentkitError ? error.code : ("internal" as const),
                   error: "Unable to complete run. Check stored status before retrying.",
                   text: "",
-                  usage: record.state.usage,
-                  cost: record.state.cost,
+                  ...totals(record),
                   waits: [],
               };
               return controller.signal.aborted
@@ -2451,6 +2456,8 @@ function readRuns(shared: Shared, scope: Scope) {
             const after = opts.after ?? 0;
             if (!Number.isSafeInteger(after) || after < 0)
                 throw new AgentkitError("invalid_input", "Invalid after " + JSON.stringify(after));
+            const signal = opts.signal ?? new AbortController().signal;
+            if (signal.aborted) return;
             const r = await store.get(scope, id);
             if (
                 !r ||
@@ -2458,15 +2465,21 @@ function readRuns(shared: Shared, scope: Scope) {
                 (r.result && r.result.status !== "waiting" && after >= r.seq)
             )
                 return;
-            const signal = opts.signal ?? new AbortController().signal;
-            yield* tail(
+            // A live cursor can be ahead of storage. Still observe the next segment boundary.
+            const events = tail(
                 store,
                 scope,
                 id,
-                after,
+                Math.min(after, r.seq),
                 signal,
-                (e) => e.type === "done" || (e.type === "wait" && e.wait.status === "open"),
+                (e) =>
+                    !e.parent &&
+                    (e.type === "done" || (e.type === "wait" && e.wait.status === "open")),
             );
+            for await (const event of events) {
+                if (signal.aborted) return;
+                if (event.seq > after) yield event;
+            }
         },
     };
 }
@@ -2817,6 +2830,7 @@ async function callModel(
     let attempt = 0;
     for (;;) {
         const provider = must(providers[r.state.model], "model");
+        r.modelId = provider.id;
         const enforced = provider.capabilities?.output === true;
         const effort = a.effort && roundEffort(provider.capabilities?.effort ?? EFFORTS, a.effort);
         const began = Date.now();
@@ -2922,6 +2936,7 @@ async function callModel(
                 willRetry: true,
             });
             r.state.model++;
+            r.modelId = fallback.id;
         }
         emit({
             type: "step",
@@ -3007,10 +3022,11 @@ function conversation(
     input: string,
     speaker: string,
     files: FileRef[] = [],
+    history?: RunRecord["history"],
 ): Message[] {
     const said = (author: string, text: string) =>
         shared ? JSON.stringify({ from: author, text }) : text;
-    const turns: { role: Message["role"]; text: string }[] = [];
+    const turns: { role: Message["role"]; text: string; run?: RunId }[] = [];
     let left = budget;
     for (const m of [...entries].reverse()) {
         if (left <= 0) break;
@@ -3018,7 +3034,11 @@ function conversation(
         if (!m.text.trim() && !sent) continue;
         const text = clip(m.text + sent, left);
         left -= text.length;
-        turns.unshift({ role: m.role, text: m.role === "user" ? said(m.author, text) : text });
+        turns.unshift({
+            role: m.role,
+            ...(m.run ? { run: m.run } : {}),
+            text: m.role === "user" ? said(m.author, text) : text,
+        });
     }
     while (turns[0]?.role === "assistant") turns.shift();
     turns.push({ role: "user", text: said(speaker, input) });
@@ -3026,6 +3046,12 @@ function conversation(
     for (const turn of turns) {
         const last = messages.at(-1);
         const block = { type: "text" as const, text: turn.text };
+        if (history && turn.role === "assistant" && turn.run)
+            history.push({
+                run: turn.run,
+                message: messages.length - (last?.role === turn.role ? 1 : 0),
+                block: last?.role === turn.role ? last.content.length : 0,
+            });
         if (last?.role === turn.role) last.content.push(block);
         else messages.push({ role: turn.role, content: [block] });
     }
@@ -3098,8 +3124,7 @@ async function drive(
             status,
             {
                 text,
-                usage: r.state.usage,
-                cost: r.state.cost,
+                ...totals(r),
                 waits: r.waits.filter((w) => w.status === "open"),
             },
             failure,
@@ -3297,7 +3322,28 @@ async function drive(
             }
             if (!allowed) return result("stopped");
         }
-        await data.checkThread(r);
+        const recordInput = (thread: string) =>
+            data.append(
+                thread,
+                {
+                    id: r.id + ":in",
+                    run: r.id,
+                    role: "user",
+                    author: r.scope.user,
+                    text: r.input,
+                    ...(r.files?.length ? { files: r.files } : {}),
+                    at: r.created,
+                },
+                r.audience,
+            );
+        const locked = threadOwner(r).user;
+        const thread = await data.checkThread(r);
+        // A shared thread may have appeared during authorization. Rejoin under its lock.
+        if (!r.parent && locked !== threadOwner(r).user) throw threadChanged;
+        if (r.origin && r.thread && !r.parent && !r.seq && thread?.handedOff) {
+            await recordInput(r.thread);
+            return result("done");
+        }
         if (settled) {
             const index = r.waits.findIndex((w) => w.id === settled?.id);
             if (index >= 0) r.waits[index] = settled;
@@ -3402,20 +3448,7 @@ async function drive(
                 r.thread && !r.parent && limit !== false
                     ? await data.threads.messages(r.thread, { limit })
                     : [];
-            if (r.thread && !r.parent)
-                await data.append(
-                    r.thread,
-                    {
-                        id: r.id + ":in",
-                        run: r.id,
-                        role: "user",
-                        author: r.scope.user,
-                        text: r.input,
-                        ...(r.files?.length ? { files: r.files } : {}),
-                        at: r.created,
-                    },
-                    r.audience,
-                );
+            if (r.thread && !r.parent) await recordInput(r.thread);
             // A subagent's task comes from its parent agent, so it isn't labelled as anyone's.
             r.state.messages = conversation(
                 previous.filter((m) => m.run !== r.id),
@@ -3424,6 +3457,7 @@ async function drive(
                 r.input,
                 r.scope.user,
                 r.files,
+                r.audience === "shared" && !r.parent ? (r.history = []) : undefined,
             );
             emit({ type: "start", model: must(models(shared, a)[0], "model").id });
             await save(store, root);
@@ -3449,6 +3483,17 @@ async function drive(
                 code ? { code, message: finishText(code) } : undefined,
             );
         }
+        const providers = models(shared, a);
+        const active =
+            r.modelId && providers[r.state.model]?.id !== r.modelId
+                ? providers.findIndex((p) => p.id === r.modelId)
+                : r.state.model;
+        if (!providers[active])
+            throw new AgentkitError(
+                "replay_mismatch",
+                "The active model changed while the run was paused",
+            );
+        r.state.model = active;
         let input: EngineInput =
             settled?.status === "cancelled"
                 ? { type: "stop" }
@@ -3638,6 +3683,7 @@ async function drive(
                 r.handoff,
             );
     } catch (error) {
+        if (error === threadChanged) throw error;
         const reason: unknown = stop.reason;
         // A durable segment that lost its lock leaves the run to the job that has it now.
         if (stop.aborted && shared.config.durable && reason instanceof AgentkitError) throw reason;
